@@ -1,5 +1,7 @@
 import { ObjectId, type Collection, type Db } from "mongodb";
 import { getDatabase } from "../../config/database.js";
+import { getAppointmentCollection } from "../appointment/appointment.model.js";
+import { getUserCollection } from "../user/user.model.js";
 import {
   PAYMENT_COLLECTION_NAME,
   PAYMENT_CURRENCY_PATTERN,
@@ -50,6 +52,10 @@ export const PAYMENT_VALIDATION_ERROR_CODES = [
   "INVALID_TEXT",
   "INVALID_PAID_AT",
   "INVALID_REFUNDED_AT",
+  "PATIENT_NOT_FOUND",
+  "INVALID_PATIENT_ROLE",
+  "APPOINTMENT_NOT_FOUND",
+  "PATIENT_APPOINTMENT_MISMATCH",
 ] as const;
 export type PaymentValidationErrorCode = (typeof PAYMENT_VALIDATION_ERROR_CODES)[number];
 
@@ -208,6 +214,50 @@ function normalizeOptionalDate(value: unknown, field: "paidAt" | "refundedAt"): 
   return new Date(value.getTime());
 }
 
+async function validatePaymentRelationships(
+  database: Db,
+  appointmentId: ObjectId,
+  patientId: ObjectId,
+): Promise<void> {
+  const patient = await getUserCollection(database).findOne(
+    { _id: patientId },
+    { projection: { _id: 1, role: 1 } },
+  );
+  if (!patient) {
+    throw new PaymentValidationError(
+      "PATIENT_NOT_FOUND",
+      "patientId",
+      "patientId does not reference an existing User.",
+    );
+  }
+  if (patient.role !== "patient") {
+    throw new PaymentValidationError(
+      "INVALID_PATIENT_ROLE",
+      "patientId",
+      "patientId must reference a User with the patient role.",
+    );
+  }
+
+  const appointment = await getAppointmentCollection(database).findOne(
+    { _id: appointmentId },
+    { projection: { _id: 1, patientId: 1 } },
+  );
+  if (!appointment) {
+    throw new PaymentValidationError(
+      "APPOINTMENT_NOT_FOUND",
+      "appointmentId",
+      "appointmentId does not reference an existing Appointment.",
+    );
+  }
+  if (!appointment.patientId.equals(patientId)) {
+    throw new PaymentValidationError(
+      "PATIENT_APPOINTMENT_MISMATCH",
+      "patientId",
+      "patientId must match the referenced appointment's patient.",
+    );
+  }
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
@@ -364,10 +414,12 @@ export async function initializePaymentModel(database?: Db): Promise<Collection<
 
 /**
  * Inserts a new payment after validating references, transaction identifiers,
- * gateway, amount, currency, status and optional tracking fields. Currency
- * defaults to BDT and status defaults to pending. A duplicate transactionId is
- * rejected by the unique transactionId_1 index (MongoDB error code 11000).
- * Sensitive keys in gatewayResponse are removed recursively before insertion.
+ * gateway, amount, currency, status and optional tracking fields. The patient
+ * must be an existing patient User and must own the referenced existing
+ * Appointment. Currency defaults to BDT and status defaults to pending. A
+ * duplicate transactionId is rejected by the unique transactionId_1 index
+ * (MongoDB error code 11000). Sensitive keys in gatewayResponse are removed
+ * recursively before insertion.
  */
 export async function createPayment(
   input: CreatePaymentInput,
@@ -405,6 +457,8 @@ export async function createPayment(
   const paidAt = normalizeOptionalDate(input.paidAt, "paidAt");
   const refundedAt = normalizeOptionalDate(input.refundedAt, "refundedAt");
   const failureReason = normalizeOptionalText(input.failureReason, "failureReason");
+
+  await validatePaymentRelationships(db, appointmentId, patientId);
 
   const now = new Date();
   const payment: PaymentDocument = {

@@ -2,6 +2,12 @@ import type { Document, IndexDescription, ObjectId } from "mongodb";
 
 export const PRESCRIPTION_COLLECTION_NAME = "prescriptions";
 
+/** Appointment statuses in which a prescription may be issued. */
+export const PRESCRIPTION_ELIGIBLE_APPOINTMENT_STATUSES = [
+  "in_progress",
+  "completed",
+] as const;
+
 /** Required text fields must contain at least one non-whitespace character. */
 export const PRESCRIPTION_NON_BLANK_PATTERN = "\\S";
 

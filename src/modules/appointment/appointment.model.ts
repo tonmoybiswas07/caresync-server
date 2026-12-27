@@ -1,6 +1,13 @@
 import { ObjectId, type Collection, type Db } from "mongodb";
 import { getDatabase } from "../../config/database.js";
 import {
+  checkDoctorClinicAssignment,
+  getDoctorProfileCollection,
+  type DoctorClinicAssignmentIssue,
+} from "../doctor-profile/doctor-profile.model.js";
+import { getSlotCollection } from "../slot/slot.model.js";
+import { getUserCollection } from "../user/user.model.js";
+import {
   APPOINTMENT_COLLECTION_NAME,
   APPOINTMENT_CONSULTATION_MODES,
   APPOINTMENT_DEFAULT_PAYMENT_STATUS,
@@ -51,6 +58,20 @@ export const APPOINTMENT_VALIDATION_ERROR_CODES = [
   "INVALID_CANCELLED_BY",
   "INVALID_COMPLETED_AT",
   "INVALID_TEXT",
+  "PATIENT_NOT_FOUND",
+  "INVALID_PATIENT_ROLE",
+  "DOCTOR_NOT_FOUND",
+  "CLINIC_NOT_FOUND",
+  "CLINIC_INACTIVE",
+  "CLINIC_NOT_ASSIGNED",
+  "SLOT_NOT_FOUND",
+  "SLOT_NOT_AVAILABLE",
+  "SLOT_DOCTOR_MISMATCH",
+  "SLOT_CLINIC_MISMATCH",
+  "SLOT_DATE_MISMATCH",
+  "SLOT_TIME_MISMATCH",
+  "SLOT_MODE_MISMATCH",
+  "SLOT_FEE_MISMATCH",
 ] as const;
 export type AppointmentValidationErrorCode =
   (typeof APPOINTMENT_VALIDATION_ERROR_CODES)[number];
@@ -207,6 +228,151 @@ function normalizeCompletedAt(value: unknown): Date | null {
   return new Date(value.getTime());
 }
 
+function throwClinicAssignmentIssue(issue: DoctorClinicAssignmentIssue): never {
+  if (issue === "CLINIC_NOT_FOUND") {
+    throw new AppointmentValidationError(
+      "CLINIC_NOT_FOUND",
+      "clinicId",
+      "clinicId does not reference an existing Clinic.",
+    );
+  }
+  if (issue === "CLINIC_INACTIVE") {
+    throw new AppointmentValidationError(
+      "CLINIC_INACTIVE",
+      "clinicId",
+      "Only active clinics can be referenced by an appointment.",
+    );
+  }
+  throw new AppointmentValidationError(
+    "CLINIC_NOT_ASSIGNED",
+    "clinicId",
+    "clinicId must be assigned to the appointment's doctor profile.",
+  );
+}
+
+async function validateAppointmentRelationships(
+  database: Db,
+  values: {
+    patientId: ObjectId;
+    doctorId: ObjectId;
+    clinicId: ObjectId | null;
+    slotId: ObjectId;
+    appointmentDate: Date;
+    startTime: string;
+    endTime: string;
+    consultationMode: AppointmentDocument["consultationMode"];
+    consultationFee: number;
+  },
+): Promise<void> {
+  const patient = await getUserCollection(database).findOne(
+    { _id: values.patientId },
+    { projection: { _id: 1, role: 1 } },
+  );
+  if (!patient) {
+    throw new AppointmentValidationError(
+      "PATIENT_NOT_FOUND",
+      "patientId",
+      "patientId does not reference an existing User.",
+    );
+  }
+  if (patient.role !== "patient") {
+    throw new AppointmentValidationError(
+      "INVALID_PATIENT_ROLE",
+      "patientId",
+      "patientId must reference a User with the patient role.",
+    );
+  }
+
+  const doctorProfile = await getDoctorProfileCollection(database).findOne(
+    { _id: values.doctorId },
+    { projection: { _id: 1, clinicIds: 1 } },
+  );
+  if (!doctorProfile) {
+    throw new AppointmentValidationError(
+      "DOCTOR_NOT_FOUND",
+      "doctorId",
+      "doctorId does not reference an existing DoctorProfile.",
+    );
+  }
+
+  if (values.clinicId !== null) {
+    const clinicIssue = await checkDoctorClinicAssignment(
+      doctorProfile,
+      values.clinicId,
+      database,
+    );
+    if (clinicIssue) {
+      throwClinicAssignmentIssue(clinicIssue);
+    }
+  }
+
+  const slot = await getSlotCollection(database).findOne({ _id: values.slotId });
+  if (!slot) {
+    throw new AppointmentValidationError(
+      "SLOT_NOT_FOUND",
+      "slotId",
+      "slotId does not reference an existing Slot.",
+    );
+  }
+  if (slot.status !== "available") {
+    throw new AppointmentValidationError(
+      "SLOT_NOT_AVAILABLE",
+      "slotId",
+      `Only available slots can be booked (current status: ${slot.status}).`,
+    );
+  }
+  if (!slot.doctorId.equals(values.doctorId)) {
+    throw new AppointmentValidationError(
+      "SLOT_DOCTOR_MISMATCH",
+      "slotId",
+      "slotId belongs to a different doctor profile than doctorId.",
+    );
+  }
+
+  const slotClinicId = slot.clinicId ?? null;
+  if (slotClinicId !== null) {
+    if (values.clinicId === null || !values.clinicId.equals(slotClinicId)) {
+      throw new AppointmentValidationError(
+        "SLOT_CLINIC_MISMATCH",
+        "clinicId",
+        "clinicId must match the referenced slot's clinicId.",
+      );
+    }
+  }
+
+  if (slot.date.getTime() !== values.appointmentDate.getTime()) {
+    throw new AppointmentValidationError(
+      "SLOT_DATE_MISMATCH",
+      "appointmentDate",
+      "appointmentDate must match the referenced slot date.",
+    );
+  }
+  if (
+    slot.startTime !== values.startTime ||
+    slot.endTime !== values.endTime
+  ) {
+    throw new AppointmentValidationError(
+      "SLOT_TIME_MISMATCH",
+      "startTime",
+      "startTime and endTime must match the referenced slot.",
+    );
+  }
+  if (slot.consultationMode !== values.consultationMode) {
+    throw new AppointmentValidationError(
+      "SLOT_MODE_MISMATCH",
+      "consultationMode",
+      "consultationMode must match the referenced slot.",
+    );
+  }
+  if (slot.consultationFee !== values.consultationFee) {
+    throw new AppointmentValidationError(
+      "SLOT_FEE_MISMATCH",
+      "consultationFee",
+      "consultationFee must match the referenced slot.",
+    );
+  }
+}
+
 async function ensureAppointmentCollection(database: Db): Promise<void> {
   const collectionExists = await database
     .listCollections({ name: APPOINTMENT_COLLECTION_NAME }, { nameOnly: true })
@@ -250,10 +416,14 @@ export async function initializeAppointmentModel(
 }
 
 /**
- * Inserts a new appointment after validating references, date, time range,
- * fee, enums and optional fields. Dates are normalized to UTC midnight.
- * The partial unique slotId_1_active_unique index rejects a second pending,
- * confirmed or in_progress appointment for the same slot (MongoDB error code 11000).
+ * Inserts a new appointment after validating references, appointment/slot
+ * consistency, date, time range, fee, enums and optional fields. The patient
+ * must be an existing patient User, the doctor must be an existing
+ * DoctorProfile, the slot must exist and be available for the same doctor, and
+ * date, times, mode, fee and any clinic-specific slot must match. Dates are
+ * normalized to UTC midnight. The partial unique slotId_1_active_unique index
+ * rejects a second pending, confirmed or in_progress appointment for the same
+ * slot (MongoDB error code 11000).
  */
 export async function createAppointment(
   input: CreateAppointmentInput,
@@ -316,6 +486,18 @@ export async function createAppointment(
   );
   const cancelledBy = normalizeOptionalObjectId(input.cancelledBy, "cancelledBy");
   const completedAt = normalizeCompletedAt(input.completedAt);
+
+  await validateAppointmentRelationships(db, {
+    patientId,
+    doctorId,
+    clinicId,
+    slotId,
+    appointmentDate,
+    startTime,
+    endTime,
+    consultationMode: input.consultationMode,
+    consultationFee,
+  });
 
   const now = new Date();
   const appointment: AppointmentDocument = {

@@ -1,6 +1,8 @@
 import { ObjectId, type Collection, type Db } from "mongodb";
 import { getDatabase } from "../../config/database.js";
 import { getAppointmentCollection } from "../appointment/appointment.model.js";
+import { getDoctorProfileCollection } from "../doctor-profile/doctor-profile.model.js";
+import { getUserCollection } from "../user/user.model.js";
 import {
   REVIEW_COLLECTION_NAME,
   REVIEW_COMMENT_MAX_LENGTH,
@@ -35,6 +37,13 @@ export const REVIEW_VALIDATION_ERROR_CODES = [
   "INVALID_IS_VISIBLE",
   "APPOINTMENT_NOT_FOUND",
   "APPOINTMENT_NOT_COMPLETED",
+  "PATIENT_NOT_FOUND",
+  "INVALID_PATIENT_ROLE",
+  "DOCTOR_NOT_FOUND",
+  "INVALID_DOCTOR_ROLE",
+  "DOCTOR_PROFILE_NOT_FOUND",
+  "PATIENT_APPOINTMENT_MISMATCH",
+  "DOCTOR_APPOINTMENT_MISMATCH",
 ] as const;
 export type ReviewValidationErrorCode = (typeof REVIEW_VALIDATION_ERROR_CODES)[number];
 
@@ -149,14 +158,21 @@ function normalizeIsVisible(value: unknown): boolean {
 }
 
 /**
- * Reviews are only allowed for completed appointments. The appointment is
- * looked up by _id so the eligibility check reflects the stored appointment
- * status at creation time.
+ * Reviews are only allowed for completed appointments and must belong to the
+ * appointment's patient and doctor. The appointment is looked up by _id so the
+ * eligibility check reflects the stored status at creation time. The review's
+ * doctorId is a User _id, mapped from appointment.doctorId (DoctorProfile _id)
+ * through doctorProfiles.userId.
  */
-async function assertAppointmentCompleted(appointmentId: ObjectId, database: Db): Promise<void> {
+async function assertAppointmentCompleted(
+  appointmentId: ObjectId,
+  patientId: ObjectId,
+  doctorId: ObjectId,
+  database: Db,
+): Promise<void> {
   const appointment = await getAppointmentCollection(database).findOne(
     { _id: appointmentId },
-    { projection: { _id: 1, status: 1 } },
+    { projection: { _id: 1, status: 1, patientId: 1, doctorId: 1 } },
   );
 
   if (!appointment) {
@@ -171,6 +187,69 @@ async function assertAppointmentCompleted(appointmentId: ObjectId, database: Db)
       "APPOINTMENT_NOT_COMPLETED",
       "appointmentId",
       `Only completed appointments can be reviewed (current status: ${appointment.status}).`,
+    );
+  }
+  if (!appointment.patientId.equals(patientId)) {
+    throw new ReviewValidationError(
+      "PATIENT_APPOINTMENT_MISMATCH",
+      "patientId",
+      "patientId must match the referenced appointment's patient.",
+    );
+  }
+  const patient = await getUserCollection(database).findOne(
+    { _id: patientId },
+    { projection: { _id: 1, role: 1 } },
+  );
+  if (!patient) {
+    throw new ReviewValidationError(
+      "PATIENT_NOT_FOUND",
+      "patientId",
+      "patientId does not reference an existing User.",
+    );
+  }
+  if (patient.role !== "patient") {
+    throw new ReviewValidationError(
+      "INVALID_PATIENT_ROLE",
+      "patientId",
+      "patientId must reference a User with the patient role.",
+    );
+  }
+
+  const doctorProfile = await getDoctorProfileCollection(database).findOne(
+    { _id: appointment.doctorId },
+    { projection: { _id: 1, userId: 1 } },
+  );
+  if (!doctorProfile) {
+    throw new ReviewValidationError(
+      "DOCTOR_PROFILE_NOT_FOUND",
+      "doctorId",
+      "The referenced appointment's DoctorProfile could not be found.",
+    );
+  }
+  if (!doctorProfile.userId.equals(doctorId)) {
+    throw new ReviewValidationError(
+      "DOCTOR_APPOINTMENT_MISMATCH",
+      "doctorId",
+      "doctorId must reference the User who owns the appointment's DoctorProfile.",
+    );
+  }
+
+  const doctorUser = await getUserCollection(database).findOne(
+    { _id: doctorId },
+    { projection: { _id: 1, role: 1 } },
+  );
+  if (!doctorUser) {
+    throw new ReviewValidationError(
+      "DOCTOR_NOT_FOUND",
+      "doctorId",
+      "doctorId does not reference an existing User.",
+    );
+  }
+  if (doctorUser.role !== "operator") {
+    throw new ReviewValidationError(
+      "INVALID_DOCTOR_ROLE",
+      "doctorId",
+      "doctorId must reference a User with the operator role.",
     );
   }
 }
@@ -219,9 +298,10 @@ export async function initializeReviewModel(database?: Db): Promise<Collection<R
  * Inserts a new review after validating ObjectId references, integer rating,
  * optional comment and visibility. isVisible defaults to true and optional
  * text is trimmed with empty values stored as null. The referenced appointment
- * must exist and have status "completed". A second review for the same
- * appointment is rejected by the unique appointmentId_1 index (MongoDB error
- * code 11000).
+ * must exist, have status "completed", and match patientId and doctorId (the
+ * doctor User _id resolved from the appointment's DoctorProfile). A second
+ * review for the same appointment is rejected by the unique appointmentId_1
+ * index (MongoDB error code 11000).
  */
 export async function createReview(
   input: CreateReviewInput,
@@ -236,7 +316,7 @@ export async function createReview(
   const comment = normalizeComment(input.comment);
   const isVisible = normalizeIsVisible(input.isVisible);
 
-  await assertAppointmentCompleted(appointmentId, db);
+  await assertAppointmentCompleted(appointmentId, patientId, doctorId, db);
 
   const now = new Date();
   const review: ReviewDocument = {

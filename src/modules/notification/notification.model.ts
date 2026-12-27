@@ -1,5 +1,6 @@
 import { ObjectId, type Collection, type Db } from "mongodb";
 import { getDatabase } from "../../config/database.js";
+import { getUserCollection } from "../user/user.model.js";
 import {
   NOTIFICATION_ACTION_URL_MAX_LENGTH,
   NOTIFICATION_ACTION_URL_PATTERN,
@@ -55,6 +56,8 @@ export const NOTIFICATION_VALIDATION_ERROR_CODES = [
   "INVALID_IS_READ",
   "INVALID_READ_AT",
   "SENSITIVE_CONTENT",
+  "RECIPIENT_NOT_FOUND",
+  "SENDER_NOT_FOUND",
 ] as const;
 export type NotificationValidationErrorCode =
   (typeof NOTIFICATION_VALIDATION_ERROR_CODES)[number];
@@ -312,6 +315,38 @@ function assertNoSensitiveContent(
   }
 }
 
+async function validateNotificationUsers(
+  database: Db,
+  recipientId: ObjectId,
+  senderId: ObjectId | null,
+): Promise<void> {
+  const recipient = await getUserCollection(database).findOne(
+    { _id: recipientId },
+    { projection: { _id: 1 } },
+  );
+  if (!recipient) {
+    throw new NotificationValidationError(
+      "RECIPIENT_NOT_FOUND",
+      "recipientId",
+      "recipientId does not reference an existing User.",
+    );
+  }
+
+  if (senderId !== null) {
+    const sender = await getUserCollection(database).findOne(
+      { _id: senderId },
+      { projection: { _id: 1 } },
+    );
+    if (!sender) {
+      throw new NotificationValidationError(
+        "SENDER_NOT_FOUND",
+        "senderId",
+        "senderId does not reference an existing User.",
+      );
+    }
+  }
+}
+
 async function ensureNotificationCollection(database: Db): Promise<void> {
   const collectionExists = await database
     .listCollections({ name: NOTIFICATION_COLLECTION_NAME }, { nameOnly: true })
@@ -361,10 +396,12 @@ export async function initializeNotificationModel(
 /**
  * Inserts a new notification after validating the recipient and optional
  * references, centralized type, title/message, related model, safe internal
- * actionUrl and read state. isRead defaults to false; readAt must be null when
- * unread and a valid Date when isRead is true. Optional text is trimmed and
- * empty values are stored as null. Notifications store only generic message
- * text and references; no profile copy or arbitrary metadata is persisted.
+ * actionUrl and read state. recipientId must reference an existing User, and
+ * senderId when provided must also reference an existing User. isRead defaults
+ * to false; readAt must be null when unread and a valid Date when isRead is
+ * true. Optional text is trimmed and empty values are stored as null.
+ * Notifications store only generic message text and references; no profile
+ * copy or arbitrary metadata is persisted.
  */
 export async function createNotification(
   input: CreateNotificationInput,
@@ -396,6 +433,8 @@ export async function createNotification(
   const actionUrl = normalizeActionUrl(input.actionUrl);
   const isRead = normalizeIsRead(input.isRead);
   const readAt = normalizeReadAt(input.readAt, isRead);
+
+  await validateNotificationUsers(db, recipientId, senderId);
 
   const now = new Date();
   const notification: NotificationDocument = {

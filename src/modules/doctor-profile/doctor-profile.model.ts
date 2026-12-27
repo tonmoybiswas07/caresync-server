@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { ObjectId, type Collection, type Db, type Document } from "mongodb";
 import { getDatabase } from "../../config/database.js";
 import { getClinicCollection } from "../clinic/clinic.model.js";
+import { getUserCollection } from "../user/user.model.js";
 import {
   DOCTOR_DEFAULT_AVERAGE_RATING,
   DOCTOR_DEFAULT_IS_AVAILABLE,
@@ -31,6 +32,28 @@ export type {
 } from "./doctor-profile.schema.js";
 
 const NAMESPACE_EXISTS_ERROR_CODE = 48;
+
+export const DOCTOR_PROFILE_VALIDATION_ERROR_CODES = [
+  "INVALID_USER_ID",
+  "USER_NOT_FOUND",
+  "INVALID_DOCTOR_ROLE",
+  "DOCTOR_PROFILE_ALREADY_EXISTS",
+] as const;
+export type DoctorProfileValidationErrorCode =
+  (typeof DOCTOR_PROFILE_VALIDATION_ERROR_CODES)[number];
+
+/** Error thrown when a doctor profile owner fails relationship validation. */
+export class DoctorProfileValidationError extends Error {
+  readonly code: DoctorProfileValidationErrorCode;
+  readonly field: "userId";
+
+  constructor(code: DoctorProfileValidationErrorCode, message: string) {
+    super(message);
+    this.name = "DoctorProfileValidationError";
+    this.code = code;
+    this.field = "userId";
+  }
+}
 
 export const DOCTOR_CLINIC_ERROR_CODES = [
   "INVALID_DOCTOR_PROFILE_ID",
@@ -81,6 +104,94 @@ function hasMongoErrorCode(error: unknown, code: number): boolean {
 
 function formatClinicIds(clinicIds: readonly ObjectId[]): string {
   return clinicIds.map((clinicId) => clinicId.toHexString()).join(", ");
+}
+
+function validateUserId(value: unknown): ObjectId {
+  if (!(value instanceof ObjectId)) {
+    throw new DoctorProfileValidationError(
+      "INVALID_USER_ID",
+      "userId must be a valid MongoDB ObjectId.",
+    );
+  }
+  return value;
+}
+
+/**
+ * A doctor profile can only belong to an existing User with the operator role.
+ * There is no separate "doctor" role in the user schema.
+ */
+async function validateDoctorOwner(userId: ObjectId, database: Db): Promise<void> {
+  const user = await getUserCollection(database).findOne(
+    { _id: userId },
+    { projection: { _id: 1, role: 1 } },
+  );
+
+  if (!user) {
+    throw new DoctorProfileValidationError(
+      "USER_NOT_FOUND",
+      "userId does not reference an existing User.",
+    );
+  }
+  if (user.role !== "operator") {
+    throw new DoctorProfileValidationError(
+      "INVALID_DOCTOR_ROLE",
+      "Doctor profiles can only be created for users with the operator role.",
+    );
+  }
+}
+
+async function assertDoctorProfileDoesNotExist(
+  userId: ObjectId,
+  database: Db,
+): Promise<void> {
+  const existingProfile = await getDoctorProfileCollection(database).findOne(
+    { userId },
+    { projection: { _id: 1 } },
+  );
+
+  if (existingProfile) {
+    throw new DoctorProfileValidationError(
+      "DOCTOR_PROFILE_ALREADY_EXISTS",
+      "A doctor profile already exists for this user.",
+    );
+  }
+}
+
+export type DoctorClinicAssignmentIssue =
+  | "CLINIC_NOT_FOUND"
+  | "CLINIC_INACTIVE"
+  | "CLINIC_NOT_ASSIGNED";
+
+/**
+ * Reusable doctor-clinic relationship check for slot and appointment helpers.
+ * Verifies that the clinic exists, is active, and is present in the doctor
+ * profile's clinicIds. Returns null when the assignment is valid.
+ */
+export async function checkDoctorClinicAssignment(
+  doctorProfile: Pick<DoctorProfileDocument, "clinicIds">,
+  clinicId: ObjectId,
+  database?: Db,
+): Promise<DoctorClinicAssignmentIssue | null> {
+  const db = resolveDatabase(database);
+  const clinic = await getClinicCollection(db).findOne(
+    { _id: clinicId },
+    { projection: { _id: 1, isActive: 1 } },
+  );
+
+  if (!clinic) {
+    return "CLINIC_NOT_FOUND";
+  }
+  if (!clinic.isActive) {
+    return "CLINIC_INACTIVE";
+  }
+  if (
+    !doctorProfile.clinicIds.some((assignedClinicId) =>
+      assignedClinicId.equals(clinicId),
+    )
+  ) {
+    return "CLINIC_NOT_ASSIGNED";
+  }
+  return null;
 }
 
 /**
@@ -244,20 +355,25 @@ export async function initializeDoctorProfileModel(
 
 /**
  * Inserts a new doctor profile with trimmed text fields, defaults and timestamps.
- * clinicIds must reference existing active clinics and contain no duplicates.
- * The unique userId_1 index rejects a second profile for the same user (MongoDB error code 11000).
+ * userId must reference an existing User with the operator role, and a user may
+ * have only one doctor profile. clinicIds must reference existing active clinics
+ * and contain no duplicates. The unique userId_1 index remains the final guard
+ * against a second profile for the same user (MongoDB error code 11000).
  */
 export async function createDoctorProfile(
   input: CreateDoctorProfileInput,
   database?: Db,
 ): Promise<DoctorProfileDocument> {
   const db = resolveDatabase(database);
+  const userId = validateUserId(input.userId);
+  await validateDoctorOwner(userId, db);
+  await assertDoctorProfileDoesNotExist(userId, db);
   const clinicIds = await validateClinicIds(input.clinicIds ?? [], db);
   const now = new Date();
 
   const profile: DoctorProfileDocument = {
     _id: new ObjectId(),
-    userId: input.userId,
+    userId,
     professionalTitle: input.professionalTitle.trim(),
     specialization: input.specialization.trim(),
     qualifications: input.qualifications.map((qualification) => qualification.trim()),

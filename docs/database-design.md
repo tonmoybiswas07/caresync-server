@@ -14,7 +14,7 @@ This document describes the database layer implemented in `server/src/modules/` 
 - **Index creation:** Each initializer calls `createIndexes()` with the model's exported index list. This is idempotent and additive; stale indexes are not dropped automatically.
 - **Existing collection validators:** Only `initializeDoctorProfileModel()` compares the stored validator with the current validator and runs `collMod` when they differ. The other initializers return when their collection already exists, so validator changes for those nine collections require an explicit migration.
 - **Timestamps:** Every collection stores required BSON `Date` values `createdAt` and `updatedAt`. There is no Mongoose timestamp middleware, database trigger, or automatic update hook. Helpers set both to the same `new Date()` on insert and manually set `updatedAt` on update.
-- **Foreign keys:** MongoDB has no foreign-key constraints. All references below are `ObjectId` fields by convention. Indexes enforce uniqueness only where documented; existence, ownership, and cross-field consistency are service-layer responsibilities unless explicitly noted.
+- **Foreign keys:** MongoDB has no foreign-key constraints. All references below are `ObjectId` fields by convention. Indexes enforce uniqueness only where documented. Cross-collection existence, ownership, role, clinic-assignment, and appointment/slot consistency checks are implemented in the insert helpers listed in sections 5.2, 6, and 7, but direct database writes bypass them and no database foreign keys exist.
 - **API surface:** No models have routes, controllers, or services yet. Existing APIs are limited to `GET /api/health`; no default model serialization layer exists.
 
 ## 2. Implemented Collections and Fields
@@ -42,7 +42,7 @@ Timestamps: required application-managed `createdAt` / `updatedAt`. There is no 
 | Field | Type | Required | Validation / behavior |
 | --- | --- | --- | --- |
 | `_id` | `ObjectId` | Auto | Primary key; referenced by `slots.doctorId` and `appointments.doctorId` |
-| `userId` | `ObjectId` | Yes | References `users._id`; unique; helper default none |
+| `userId` | `ObjectId` | Yes | References `users._id`; unique. `createDoctorProfile()` verifies the User exists and has `role: "operator"` (there is no `doctor` role), and rejects a second profile for the same user before insert |
 | `professionalTitle` | `string` | Yes | 1–120 characters; helper trims |
 | `specialization` | `string` | Yes | 1–120 characters; helper trims |
 | `qualifications` | `string[]` | Yes | 1–20 entries, each 1–200 characters; helper trims each |
@@ -50,7 +50,7 @@ Timestamps: required application-managed `createdAt` / `updatedAt`. There is no 
 | `consultationFee` | `number` | Yes | Minimum 0; zero is allowed; integer not enforced |
 | `bio` | `string` | Yes | Max 2000 characters; may be empty; helper trims |
 | `languages` | `string[]` | Yes | 1–20 entries, each 1–60 characters; helper trims each |
-| `clinicIds` | `ObjectId[]` | Yes | References `clinics._id`; max 50; `uniqueItems: true`; may be empty. Helper verifies existence, active status, and uniqueness |
+| `clinicIds` | `ObjectId[]` | Yes | References `clinics._id`; max 50; `uniqueItems: true`; may be empty. `createDoctorProfile()` and `updateDoctorProfileClinicIds()` verify each ID is an ObjectId, exists, is active, and is not duplicated |
 | `licenseNumber` | `string` | Yes | 1–100 characters; helper trims |
 | `licenseDocuments` | `string[]` | Yes | 1–10 entries, each 1–2048 characters; helper trims each |
 | `verificationStatus` | `string` enum | Yes | `pending`, `approved`, or `rejected`; helper default `pending` |
@@ -110,8 +110,8 @@ Timestamps: required application-managed. Optional text fields are stored as `nu
 | Field | Type | Required | Validation / behavior |
 | --- | --- | --- | --- |
 | `_id` | `ObjectId` | Auto | Primary key |
-| `doctorId` | `ObjectId` | Yes | References `doctorProfiles._id`; not `users._id` |
-| `clinicId` | `ObjectId \| null` | No | References `clinics._id`; helper default `null` |
+| `doctorId` | `ObjectId` | Yes | References `doctorProfiles._id`; not `users._id`. `createSlot()` verifies the DoctorProfile exists |
+| `clinicId` | `ObjectId \| null` | No | References `clinics._id`; helper default `null`. When supplied, `createSlot()` verifies the clinic exists, is active, and is assigned to the doctor's `clinicIds` |
 | `date` | `Date` | Yes | Helper normalizes to UTC midnight |
 | `startTime` | `string` | Yes | 24-hour `HH:MM` pattern |
 | `endTime` | `string` | Yes | 24-hour `HH:MM` pattern; must be later than `startTime` (validator `$expr` and helper) |
@@ -121,17 +121,17 @@ Timestamps: required application-managed. Optional text fields are stored as `nu
 | `createdAt` | `Date` | Yes | Set by helper |
 | `updatedAt` | `Date` | Yes | Set equal to `createdAt` by helper |
 
-Timestamps: required application-managed. `createSlot()` validates the time range, fee, mode, and status, but does not verify doctor/clinic existence, clinic activity, or doctor-clinic assignment.
+Timestamps: required application-managed. `createSlot()` validates the time range, fee, mode, status, doctor existence, and—when `clinicId` is supplied—clinic existence, active status, and doctor-clinic assignment.
 
 ### 2.6 `appointments` — Appointment
 
 | Field | Type | Required | Validation / behavior |
 | --- | --- | --- | --- |
 | `_id` | `ObjectId` | Auto | Primary key |
-| `patientId` | `ObjectId` | Yes | References `users._id` |
-| `doctorId` | `ObjectId` | Yes | References `doctorProfiles._id`; not `users._id` |
-| `clinicId` | `ObjectId \| null` | No | References `clinics._id`; helper default `null` |
-| `slotId` | `ObjectId` | Yes | References `slots._id` |
+| `patientId` | `ObjectId` | Yes | References `users._id`. `createAppointment()` verifies the User exists and has `role: "patient"` |
+| `doctorId` | `ObjectId` | Yes | References `doctorProfiles._id`; not `users._id`. `createAppointment()` verifies the DoctorProfile exists |
+| `clinicId` | `ObjectId \| null` | No | References `clinics._id`; helper default `null`. When supplied, must be an active clinic assigned to the doctor; a clinic-specific slot requires the appointment `clinicId` to match the slot clinic |
+| `slotId` | `ObjectId` | Yes | References `slots._id`. `createAppointment()` verifies the Slot exists, is `available`, belongs to the same doctor, and matches appointment date, start/end time, consultation mode, fee, and clinic rules |
 | `appointmentDate` | `Date` | Yes | Helper normalizes to UTC midnight |
 | `startTime` | `string` | Yes | 24-hour `HH:MM` pattern |
 | `endTime` | `string` | Yes | 24-hour `HH:MM` pattern; must be later than `startTime` (validator `$expr` and helper) |
@@ -147,15 +147,15 @@ Timestamps: required application-managed. `createSlot()` validates the time rang
 | `createdAt` | `Date` | Yes | Set by helper |
 | `updatedAt` | `Date` | Yes | Set equal to `createdAt` by helper |
 
-Timestamps: required application-managed. `reasonForVisit` and `symptoms` are sensitive medical context; access control and projection must be provided by future APIs.
+Timestamps: required application-managed. `createAppointment()` validates cross-collection relationships and slot consistency before insert; `reasonForVisit` and `symptoms` are sensitive medical context, so access control and projection must be provided by future APIs.
 
 ### 2.7 `payments` — Payment
 
 | Field | Type | Required | Validation / behavior |
 | --- | --- | --- | --- |
 | `_id` | `ObjectId` | Auto | Primary key |
-| `appointmentId` | `ObjectId` | Yes | References `appointments._id`; non-unique (multiple attempts permitted) |
-| `patientId` | `ObjectId` | Yes | References `users._id` |
+| `appointmentId` | `ObjectId` | Yes | References `appointments._id`; non-unique (multiple attempts permitted). `createPayment()` verifies the Appointment exists |
+| `patientId` | `ObjectId` | Yes | References `users._id`. `createPayment()` verifies the User exists with `role: "patient"` and matches the appointment's `patientId` |
 | `transactionId` | `string` | Yes | 1–128 characters; unique; helper trims |
 | `gateway` | `string` enum | Yes | `sslcommerz` or `stripe` |
 | `gatewayTransactionId` | `string \| null` | No | 1–128 characters or null; helper trims and rejects empty/whitespace with `INVALID_GATEWAY_TRANSACTION_ID`; omit or pass `null` when unset |
@@ -170,16 +170,16 @@ Timestamps: required application-managed. `reasonForVisit` and `symptoms` are se
 | `createdAt` | `Date` | Yes | Set by helper |
 | `updatedAt` | `Date` | Yes | Set equal to `createdAt` by helper |
 
-Timestamps: required application-managed. Raw card numbers, CVV/CVC, expiry data, payment credentials, and tokens are not schema fields.
+Timestamps: required application-managed. `createPayment()` validates appointment existence, patient existence/role, and patient ownership before insert. Raw card numbers, CVV/CVC, expiry data, payment credentials, and tokens are not schema fields.
 
 ### 2.8 `prescriptions` — Prescription
 
 | Field | Type | Required | Validation / behavior |
 | --- | --- | --- | --- |
 | `_id` | `ObjectId` | Auto | Primary key |
-| `appointmentId` | `ObjectId` | Yes | References `appointments._id`; unique |
-| `patientId` | `ObjectId` | Yes | References `users._id` |
-| `doctorId` | `ObjectId` | Yes | References `users._id`; not `doctorProfiles._id` |
+| `appointmentId` | `ObjectId` | Yes | References `appointments._id`; unique. `createPrescription()` verifies the appointment exists with status `in_progress` or `completed`, and rejects duplicates before insert |
+| `patientId` | `ObjectId` | Yes | References `users._id`. `createPrescription()` verifies the User exists with `role: "patient"` and matches the appointment's `patientId` |
+| `doctorId` | `ObjectId` | Yes | References `users._id`; not `doctorProfiles._id`. `createPrescription()` maps `appointment.doctorId` (DoctorProfile `_id`) through `doctorProfiles.userId` and requires the referenced operator User to match |
 | `diagnosis` | `string` | Yes | 1–2000 characters; must match `\S` (non-blank); helper trims |
 | `medicines` | `PrescriptionMedicine[]` | Yes | 1–50 items; each item has required non-blank `name` (1–200), `dosage` (1–100), `frequency` (1–100), `duration` (1–100), and optional `instructions` (1–500 or null); item extras rejected |
 | `tests` | `string[] \| null` | No | Max 50 entries, each 1–200 characters and non-blank; or null |
@@ -189,31 +189,31 @@ Timestamps: required application-managed. Raw card numbers, CVV/CVC, expiry data
 | `createdAt` | `Date` | Yes | Set by helper |
 | `updatedAt` | `Date` | Yes | Set equal to `createdAt` by helper |
 
-Timestamps: required application-managed. Contains sensitive clinical data; no access-control or projection layer exists yet.
+Timestamps: required application-managed. `createPrescription()` validates appointment eligibility, patient ownership, and doctor identity via `doctorProfiles.userId` before insert. Contains sensitive clinical data; no access-control or projection layer exists yet.
 
 ### 2.9 `reviews` — Review
 
 | Field | Type | Required | Validation / behavior |
 | --- | --- | --- | --- |
 | `_id` | `ObjectId` | Auto | Primary key |
-| `appointmentId` | `ObjectId` | Yes | References `appointments._id`; unique |
-| `patientId` | `ObjectId` | Yes | References `users._id` |
-| `doctorId` | `ObjectId` | Yes | References `users._id`; not `doctorProfiles._id` |
+| `appointmentId` | `ObjectId` | Yes | References `appointments._id`; unique. `createReview()` verifies the appointment exists and has `status: "completed"` |
+| `patientId` | `ObjectId` | Yes | References `users._id`. `createReview()` verifies the User exists with `role: "patient"` and matches the appointment's `patientId` |
+| `doctorId` | `ObjectId` | Yes | References `users._id`; not `doctorProfiles._id`. `createReview()` maps `appointment.doctorId` (DoctorProfile `_id`) through `doctorProfiles.userId` and requires the referenced operator User to match |
 | `rating` | `int` | Yes | BSON integer from 1 through 5; helper also requires `Number.isInteger` |
 | `comment` | `string \| null` | No | 1–1000 characters or null; helper trims and converts blank to `null` |
 | `isVisible` | `boolean` | Yes | Helper default `true` |
 | `createdAt` | `Date` | Yes | Set by helper |
 | `updatedAt` | `Date` | Yes | Set equal to `createdAt` by helper |
 
-Timestamps: required application-managed. `createReview()` checks that the referenced appointment exists and has `status: "completed"` before insert; direct inserts bypass that check.
+Timestamps: required application-managed. `createReview()` checks that the referenced appointment exists, has `status: "completed"`, and matches both patient and doctor (doctor mapped through `doctorProfiles.userId`) before insert; direct inserts bypass those checks.
 
 ### 2.10 `notifications` — Notification
 
 | Field | Type | Required | Validation / behavior |
 | --- | --- | --- | --- |
 | `_id` | `ObjectId` | Auto | Primary key |
-| `recipientId` | `ObjectId` | Yes | References `users._id` |
-| `senderId` | `ObjectId \| null` | No | Optional references `users._id`; helper default `null` |
+| `recipientId` | `ObjectId` | Yes | References `users._id`. `createNotification()` verifies the User exists |
+| `senderId` | `ObjectId \| null` | No | Optional references `users._id`; helper default `null`. When supplied, `createNotification()` verifies the User exists |
 | `type` | `string` enum | Yes | One of 11 centralized types; see section 5.3 |
 | `title` | `string` | Yes | 1–200 characters; non-blank `\S`; helper trims |
 | `message` | `string` | Yes | 1–2000 characters; non-blank `\S`; helper trims |
@@ -299,7 +299,7 @@ Part 2 removed no unique, partial-unique, multikey, or geospatial index definiti
 ### 3.3 Index Design Notes
 
 - Equality predicates lead compounds (`role`, `isAvailable`, `paymentStatus`, `recipientId`, `doctorId + status`, `clinicId + consultationMode + status`); date fields follow for range/sort usage.
-- **Slot scheduling safety:** The unique `doctorId_1_date_1_startTime_1_endTime_1` definition is unchanged and permits multiple slots on different dates/times while blocking exact duplicate slot definitions for the same doctor. User-facing clinic/status/mode indexes added or redefined in Part 2 are non-unique query aids. Different clinics and consultation modes use distinct slot documents; the unique definition still prevents the same doctor from holding identical date/start/end times at multiple clinics. Overlapping but non-identical ranges, appointment/slot detail matching, `slots.status` synchronization, and atomic booking remain service-layer responsibilities. Indexes alone do not prevent all double-booking races.
+- **Slot scheduling safety:** The unique `doctorId_1_date_1_startTime_1_endTime_1` definition is unchanged and permits multiple slots on different dates/times while blocking exact duplicate slot definitions for the same doctor. User-facing clinic/status/mode indexes added or redefined in Part 2 are non-unique query aids. Different clinics and consultation modes use distinct slot documents; the unique definition still prevents the same doctor from holding identical date/start/end times at multiple clinics. `createSlot()` validates the doctor and optional clinic/assignment, and `createAppointment()` validates slot status and appointment/slot detail matching, but overlapping non-identical slot ranges, `slots.status` synchronization, and atomic booking remain service-layer responsibilities. Indexes alone do not prevent all double-booking races; see section 7.2.
 - **Partial unique indexes:** `appointments.slotId_1_active_unique` continues to allow at most one `pending`, `confirmed`, or `in_progress` appointment per slot; terminal/cancelled records release the index key. Payment gateway lookup remains partial on string `gatewayTransactionId`.
 - Notification query patterns require both `recipientId_1_createdAt_-1` (all notifications, newest first) and `recipientId_1_isRead_1_createdAt_-1` (filtered by read state). The read-state field between them means neither replaces the other.
 - **Deferred / speculative indexes:** No doctor-listing sort index was added because no concrete default sort field or order is implemented/documented yet; `averageRating`, `experienceYears`, and `consultationFee` sorts need an API contract and `explain()` measurements first. No `clinic city + isActive` compound was added because the existing single-field indexes cover the stated standalone predicates. Add indexes only when a measured query requires them.
@@ -331,7 +331,7 @@ Part 2 removed no unique, partial-unique, multikey, or geospatial index definiti
   - `slots`: `endTime > startTime`.
   - `appointments`: `endTime > startTime`.
   - `notifications`: `isRead: false` requires null/absent `readAt`; `isRead: true` requires a non-null `readAt`.
-- MongoDB validation does **not** perform reference existence checks, ownership checks, state-transition checks, or cross-collection consistency checks.
+- MongoDB validation does **not** perform reference existence checks, ownership checks, state-transition checks, or cross-collection consistency checks. Those checks are implemented only in the model insert/update helpers described below and are bypassed by direct database writes.
 
 ### 5.2 Helper Behavior and Defaults
 
@@ -340,15 +340,15 @@ The `create*` helpers normalize inputs before insert, throw typed validation err
 | Model helper | Defaults applied | Normalization / pre-insert checks |
 | --- | --- | --- |
 | `createUser` | `role: "patient"`, `status: "active"`, `profileImage: null` | Trims `name`; trims/lowercases `email`; relies on schema for required/enum/length checks |
-| `createDoctorProfile` | `verificationStatus: "pending"`, `averageRating: 0`, `totalReviews: 0`, `isAvailable: false`, `clinicIds: []` when omitted | Trims text and array strings; validates `clinicIds` are ObjectIds, unique, exist, and are active |
+| `createDoctorProfile` | `verificationStatus: "pending"`, `averageRating: 0`, `totalReviews: 0`, `isAvailable: false`, `clinicIds: []` when omitted | Trims text and array strings; validates `userId` is an ObjectId, references an existing User with role `operator`, and has no existing profile; validates `clinicIds` are ObjectIds, unique, exist, and are active |
 | `createDepartment` | `isActive: true`, `displayOrder: 0`, optional text `null` | Trims text; lowercases `slug` |
 | `createClinic` | `isActive: true`, `images: []`, `facilities: []`, `openingHours: {}`, optional text/location `null` | Trims text/array entries; lowercases `slug` and `email`; blank optional text becomes `null` |
-| `createSlot` | `status: "available"`, `clinicId: null` | Normalizes date to UTC midnight; validates ObjectIds, HH:MM times, `endTime > startTime`, finite fee > 0, mode, status |
-| `createAppointment` | `status: "pending"`, `paymentStatus: "unpaid"`, optional fields `null` | Normalizes date to UTC midnight; validates ObjectIds, HH:MM times, `endTime > startTime`, finite fee > 0, enums; no slot/doctor/patient existence or matching checks |
-| `createPayment` | `status: "pending"`, `currency: "BDT"`, optional fields `null` | Validates ObjectIds, trimmed transaction IDs, enums, finite amount > 0, uppercase 3-letter currency; recursively sanitizes `gatewayResponse` |
-| `createPrescription` | Optional fields `null` | Validates ObjectIds, required non-blank fields, medicine item shape, arrays/limits; does not check appointment existence or completion |
-| `createReview` | `isVisible: true`, optional comment `null` | Validates ObjectIds, integer rating 1–5, comment; checks appointment exists and is `completed` before insert |
-| `createNotification` | `isRead: false`, `readAt: null`, optional fields `null` | Validates ObjectIds, centralized type, non-blank title/message, related model, safe action URL, read-state consistency; runs best-effort sensitive-content check |
+| `createSlot` | `status: "available"`, `clinicId: null` | Normalizes date to UTC midnight; validates ObjectIds, HH:MM times, `endTime > startTime`, finite fee > 0, mode, status; verifies DoctorProfile exists and, when `clinicId` is supplied, clinic existence/active status/doctor assignment |
+| `createAppointment` | `status: "pending"`, `paymentStatus: "unpaid"`, optional fields `null` | Normalizes date to UTC midnight; validates ObjectIds, HH:MM times, `endTime > startTime`, finite fee > 0, enums; verifies patient User/role, DoctorProfile, optional active clinic/assignment, and Slot existence/`available` status/doctor/clinic/date/time/mode/fee matching |
+| `createPayment` | `status: "pending"`, `currency: "BDT"`, optional fields `null` | Validates ObjectIds, trimmed transaction IDs, enums, finite amount > 0, uppercase 3-letter currency; recursively sanitizes `gatewayResponse`; verifies patient User/role and that the appointment exists and belongs to that patient |
+| `createPrescription` | Optional fields `null` | Validates ObjectIds, required non-blank fields, medicine item shape, arrays/limits; verifies appointment exists with status `in_progress` or `completed`, patient User/role matches appointment, doctor User/operator matches the appointment's DoctorProfile via `doctorProfiles.userId`, and no prescription exists for the appointment |
+| `createReview` | `isVisible: true`, optional comment `null` | Validates ObjectIds, integer rating 1–5, comment; verifies appointment exists, is `completed`, and matches patient User/patient role and doctor User/operator via `doctorProfiles.userId` |
+| `createNotification` | `isRead: false`, `readAt: null`, optional fields `null` | Validates ObjectIds, centralized type, non-blank title/message, related model, safe action URL, read-state consistency; verifies recipient User exists and optional sender User exists; runs best-effort sensitive-content check |
 
 ### 5.3 Enum Reference
 
@@ -361,6 +361,7 @@ The `create*` helpers normalize inputs before insert, throw typed validation err
 | `SLOT_STATUSES` | `available`, `booked`, `blocked` |
 | `APPOINTMENT_STATUSES` | `pending`, `confirmed`, `in_progress`, `completed`, `cancelled` |
 | `APPOINTMENT_ACTIVE_STATUSES` (partial index subset) | `pending`, `confirmed`, `in_progress` |
+| `PRESCRIPTION_ELIGIBLE_APPOINTMENT_STATUSES` | `in_progress`, `completed` |
 | `APPOINTMENT_PAYMENT_STATUSES` | `unpaid`, `paid`, `refunded`, `failed` |
 | `PAYMENT_GATEWAYS` | `sslcommerz`, `stripe` |
 | `PAYMENT_STATUSES` | `pending`, `paid`, `failed`, `refunded` |
@@ -375,26 +376,26 @@ The `create*` helpers normalize inputs before insert, throw typed validation err
 
 | Source field | Target | Cardinality | Database enforcement | Validation status |
 | --- | --- | --- | --- | --- |
-| `doctorProfiles.userId` | `users._id` | Each profile → one User; each User → 0..1 profile | Unique `userId_1` | User existence/role not checked by DB or helper |
-| `doctorProfiles.clinicIds[]` | `clinics._id` | Each doctor → many Clinics; each Clinic → many doctors | `uniqueItems` prevents duplicate IDs within one array; multikey index | Helper checks clinic existence and active status on create/update; no ongoing enforcement if a clinic is later deactivated |
-| `slots.doctorId` | `doctorProfiles._id` | Each slot → one DoctorProfile; doctor → many slots | None beyond ObjectId type | Existence not checked by DB or slot helper |
-| `slots.clinicId` | `clinics._id` | Each slot → 0..1 Clinic | None beyond ObjectId type | Existence/active/assignment not checked by slot helper |
-| `appointments.patientId` | `users._id` | Each appointment → one patient User | None beyond ObjectId type | Existence/role not checked by DB or appointment helper |
-| `appointments.doctorId` | `doctorProfiles._id` | Each appointment → one DoctorProfile | None beyond ObjectId type | Existence/matching with slot not checked by DB or appointment helper |
-| `appointments.clinicId` | `clinics._id` | Each appointment → 0..1 Clinic | None beyond ObjectId type | Existence/matching with slot not checked by DB or appointment helper |
-| `appointments.slotId` | `slots._id` | Each appointment → one Slot; slot → 0..many historical appointments, at most one active | Partial unique `slotId_1_active_unique` | Slot existence and appointment/slot detail matching are service-layer responsibilities |
-| `appointments.cancelledBy` | `users._id` | Each appointment → 0..1 cancelling User | None beyond ObjectId type | Existence and state consistency service-layer |
-| `payments.appointmentId` | `appointments._id` | Each payment → one Appointment; appointment → 0..many payment attempts | Non-unique index | Existence/amount/patient matching not checked by DB or helper |
-| `payments.patientId` | `users._id` | Each payment → one patient User | None beyond ObjectId type | Existence/matching with appointment not checked by DB or helper |
-| `prescriptions.appointmentId` | `appointments._id` | Each prescription → one Appointment; appointment → 0..1 prescription | Unique `appointmentId_1` | Appointment existence/completion and patient/doctor matching are service-layer responsibilities; helper only checks ObjectId type |
-| `prescriptions.patientId` | `users._id` | Each prescription → one patient User | None beyond ObjectId type | Not checked by helper or DB |
-| `prescriptions.doctorId` | `users._id` | Each prescription → one doctor User | None beyond ObjectId type | Not checked by helper or DB |
-| `reviews.appointmentId` | `appointments._id` | Each review → one Appointment; appointment → 0..1 review | Unique `appointmentId_1` | Helper checks existence and `status: "completed"` before insert; direct inserts bypass; patient/doctor matching is service-layer |
-| `reviews.patientId` | `users._id` | Each review → one patient User | None beyond ObjectId type | Not checked by helper or DB |
-| `reviews.doctorId` | `users._id` | Each review → one doctor User | None beyond ObjectId type | Not checked by helper or DB |
-| `notifications.recipientId` | `users._id` | Each notification → one recipient User; user → many notifications | None beyond ObjectId type | Existence not checked by DB or helper |
-| `notifications.senderId` | `users._id` | Each notification → 0..1 sender User | None beyond ObjectId type | Existence not checked by DB or helper |
-| `notifications.relatedId` + `relatedModel` | One of `appointments`, `prescriptions`, `payments`, `reviews` | Optional polymorphic reference | No cross-collection check; `relatedModel` enum only | Existence and paired consistency are service-layer responsibilities |
+| `doctorProfiles.userId` | `users._id` | Each profile → one User; each User → 0..1 profile | Unique `userId_1` | `createDoctorProfile()` verifies User exists, has role `operator`, and has no existing profile; unique index is the final race guard. Later role/status changes and direct writes are not enforced |
+| `doctorProfiles.clinicIds[]` | `clinics._id` | Each doctor → many Clinics; each Clinic → many doctors | `uniqueItems` prevents duplicate IDs within one array; multikey index | `createDoctorProfile()` / `updateDoctorProfileClinicIds()` verify clinic existence, active status, and uniqueness; no ongoing enforcement if a clinic is later deactivated |
+| `slots.doctorId` | `doctorProfiles._id` | Each slot → one DoctorProfile; doctor → many slots | None beyond ObjectId type | `createSlot()` verifies DoctorProfile existence; direct writes bypass |
+| `slots.clinicId` | `clinics._id` | Each slot → 0..1 Clinic | None beyond ObjectId type | `createSlot()` verifies clinic existence, active status, and assignment to the doctor when supplied; direct writes bypass |
+| `appointments.patientId` | `users._id` | Each appointment → one patient User | None beyond ObjectId type | `createAppointment()` verifies User exists and has role `patient`; direct writes bypass |
+| `appointments.doctorId` | `doctorProfiles._id` | Each appointment → one DoctorProfile | None beyond ObjectId type | `createAppointment()` verifies DoctorProfile exists and matches the slot's `doctorId`; direct writes bypass |
+| `appointments.clinicId` | `clinics._id` | Each appointment → 0..1 Clinic | None beyond ObjectId type | `createAppointment()` verifies active clinic and doctor assignment when supplied, and requires equality with `slot.clinicId` when the slot is clinic-specific; direct writes bypass |
+| `appointments.slotId` | `slots._id` | Each appointment → one Slot; slot → 0..many historical appointments, at most one active | Partial unique `slotId_1_active_unique` | `createAppointment()` verifies slot existence, `available` status, same doctor, and matching clinic/date/time/mode/fee. Atomic reservation/transaction and `slots.status` synchronization remain service-layer requirements (section 7.2) |
+| `appointments.cancelledBy` | `users._id` | Each appointment → 0..1 cancelling User | None beyond ObjectId type | Not checked by helper; existence and state consistency are service-layer |
+| `payments.appointmentId` | `appointments._id` | Each payment → one Appointment; appointment → 0..many payment attempts | Non-unique index | `createPayment()` verifies Appointment exists; direct writes bypass |
+| `payments.patientId` | `users._id` | Each payment → one patient User | None beyond ObjectId type | `createPayment()` verifies User exists with role `patient` and matches the referenced appointment's `patientId`; direct writes bypass |
+| `prescriptions.appointmentId` | `appointments._id` | Each prescription → one Appointment; appointment → 0..1 prescription | Unique `appointmentId_1` | `createPrescription()` verifies Appointment exists with status `in_progress` or `completed` and rejects duplicates before insert; unique index remains the race guard |
+| `prescriptions.patientId` | `users._id` | Each prescription → one patient User | None beyond ObjectId type | `createPrescription()` verifies User exists with role `patient` and matches the appointment's `patientId`; direct writes bypass |
+| `prescriptions.doctorId` | `users._id` | Each prescription → one doctor User | None beyond ObjectId type | `createPrescription()` verifies User exists with role `operator` and equals the `userId` of the appointment's DoctorProfile (`appointment.doctorId` → `doctorProfiles._id` → `userId`); direct writes bypass |
+| `reviews.appointmentId` | `appointments._id` | Each review → one Appointment; appointment → 0..1 review | Unique `appointmentId_1` | `createReview()` verifies Appointment exists and has `status: "completed"`; unique index prevents duplicates; direct writes bypass status check |
+| `reviews.patientId` | `users._id` | Each review → one patient User | None beyond ObjectId type | `createReview()` verifies User exists with role `patient` and matches the appointment's `patientId`; direct writes bypass |
+| `reviews.doctorId` | `users._id` | Each review → one doctor User | None beyond ObjectId type | `createReview()` verifies User exists with role `operator` and equals the `userId` of the appointment's DoctorProfile (`appointment.doctorId` → `doctorProfiles._id` → `userId`); direct writes bypass |
+| `notifications.recipientId` | `users._id` | Each notification → one recipient User; user → many notifications | None beyond ObjectId type | `createNotification()` verifies recipient User exists; direct writes bypass |
+| `notifications.senderId` | `users._id` | Each notification → 0..1 sender User | None beyond ObjectId type | `createNotification()` verifies sender User exists when supplied; direct writes bypass |
+| `notifications.relatedId` + `relatedModel` | One of `appointments`, `prescriptions`, `payments`, `reviews` | Optional polymorphic reference | No cross-collection check; `relatedModel` enum only | Helper validates the `relatedModel` enum; existence and paired consistency remain service-layer responsibilities |
 
 ### 6.2 Doctor Reference Consistency
 
@@ -403,10 +404,11 @@ The current schema uses two different doctor reference targets:
 - **DoctorProfile ID (`doctorProfiles._id`):** `slots.doctorId`, `appointments.doctorId`.
 - **User ID (`users._id`):** `prescriptions.doctorId`, `reviews.doctorId`.
 
-This matches the existing model specifications and is preserved. Future services must map between the two using the unique `doctorProfiles.userId` relationship:
+This matches the existing model specifications and is preserved without any persisted-field rename or migration. `createPrescription()` and `createReview()` implement the mapping through the unique `doctorProfiles.userId` relationship:
 
-- To create a prescription/review from an appointment, resolve the appointment's `doctorId` (DoctorProfile `_id`) to its `userId` and use that as the prescription/review `doctorId`.
+- To create a prescription or review from an appointment, load the appointment's `doctorId` (DoctorProfile `_id`), resolve its `userId`, and compare that User `_id` with the prescription/review `doctorId`. The referenced User must exist with role `operator`. Passing the DoctorProfile `_id` as a prescription/review `doctorId` is rejected with `DOCTOR_APPOINTMENT_MISMATCH`.
 - To list an appointment by doctor-user, resolve that user's DoctorProfile `_id` first.
+- `createSlot()` and `createAppointment()` use DoctorProfile `_id` directly for `doctorId`, and verify slot/appointment doctor consistency against that same ID.
 
 ### 6.3 Department Relationship
 
@@ -575,26 +577,26 @@ erDiagram
     REVIEW |o..o{ NOTIFICATION : "relatedId optional"
 ```
 
-The four dashed notification relationships are polymorphic alternatives: one notification has at most one `relatedId`/`relatedModel` pair, not one of each. The diagram shows logical relationships; only the unique constraints, partial unique indexes, schema type checks, and `$expr` rules listed in this document are enforced by MongoDB. `DEPARTMENT` is intentionally unconnected because no implemented collection references it.
+The four dashed notification relationships are polymorphic alternatives: one notification has at most one `relatedId`/`relatedModel` pair, not one of each. The diagram shows logical relationships; only the unique constraints, partial unique indexes, schema type checks, and `$expr` rules listed in this document are enforced by MongoDB itself. Cross-collection reference, ownership, role, and slot-consistency rules described in sections 5.2, 6, and 7 are enforced by the model helpers, not by database foreign keys. `DEPARTMENT` is intentionally unconnected because no implemented collection references it.
 
 ## 7. Business Integrity Rules and Enforcement
 
 | # | Rule | Enforcement today | Remaining service-layer / operational requirement |
 | --- | --- | --- | --- |
 | 1 | User must have a valid supported role | MongoDB enum `admin`, `operator`, `patient`; helper default `patient` | Role assignment/authorization logic; no `doctor` role exists |
-| 2 | DoctorProfile must belong to a valid User | `userId` required ObjectId and unique index | Check User exists and is eligible before creating a profile; there is no DB foreign key |
-| 3 | Only active clinics may be assigned to doctors | `createDoctorProfile()` and `updateDoctorProfileClinicIds()` verify all clinic IDs exist and are active | Re-check on every assignment; deactivating a clinic later does not remove existing links, and direct writes bypass the helper |
-| 4 | Slot must have a valid doctor and valid time range | Time format pattern; `endTime > startTime` enforced by `$expr` and helper; doctor is required ObjectId | Verify DoctorProfile exists (and clinic exists/active if supplied) in service layer |
+| 2 | DoctorProfile must belong to a valid User with the operator role | `userId` required ObjectId and unique `userId_1`; `createDoctorProfile()` verifies the User exists, has role `operator`, and has no existing profile before insert | Unique index is the final race guard; direct writes bypass the helper, and later User role/status changes are not cascaded |
+| 3 | Only active clinics may be assigned to doctors | `createDoctorProfile()` / `updateDoctorProfileClinicIds()` verify clinic IDs are ObjectIds, unique, exist, and are active; `createSlot()` / `createAppointment()` call `checkDoctorClinicAssignment()` to verify existence, active status, and doctor assignment | Deactivating a clinic later does not remove existing links, and direct writes bypass helpers |
+| 4 | Slot must have a valid doctor, optional assigned clinic, and valid time range | Time format pattern; `endTime > startTime` enforced by `$expr` and helper; `createSlot()` verifies DoctorProfile exists and, when `clinicId` is supplied, verifies clinic existence, active status, and doctor assignment | Direct writes bypass helper checks; overlapping non-identical slot ranges are not DB-constrained |
 | 5 | Slot end time must be later than start time | MongoDB `$expr` on `slots` plus helper check | None for stored slots; direct writes are also constrained |
-| 6 | Appointment must reference valid patient, doctor, and slot | Required ObjectId types only | Verify all three documents exist and are eligible; helper does not query them |
-| 7 | Appointment time and doctor must match the referenced slot | Time format/range at DB/helper level only | Service layer must load the slot and verify doctor, date, start/end, mode, fee, and clinic consistency, preferably under a transaction/lock |
-| 8 | One slot must not be booked by multiple active appointments | Partial unique `slotId_1_active_unique` on `pending`, `confirmed`, `in_progress` | Inserts must be atomic at the application level (single unique insert or transaction); service must update slot status alongside booking. Completed/cancelled records do not block reuse by design. Concurrent status changes and slot-status synchronization are not DB-enforced |
-| 9 | Payment amount must be positive | MongoDB numeric bound `> 0`; helper finite check | Verify amount against appointment/expected charge in service layer |
+| 6 | Appointment must reference valid patient, doctor, and slot | `createAppointment()` verifies patient User exists with role `patient`, DoctorProfile exists, and Slot exists with status `available` | Direct writes bypass helpers; booking still needs atomic reservation/transaction to close read-then-write races; `cancelledBy` existence is not helper-validated |
+| 7 | Appointment time and doctor must match the referenced slot | `createAppointment()` verifies doctor ownership of the slot, clinic equality for clinic-specific slots, date, start/end time, consultation mode, and fee against the stored slot | The check runs before insert and is not a lock; service layer must re-check/reserve atomically and keep slot status synchronized (section 7.2) |
+| 8 | One slot must not be booked by multiple active appointments | Partial unique `slotId_1_active_unique` on `pending`, `confirmed`, `in_progress`; helper rejects non-`available` slots | Active inserts require atomic slot reservation or a transaction; `slots.status` synchronization and compensation on failed booking are service-layer responsibilities. Completed/cancelled records release the index key by design |
+| 9 | Payment amount must be positive | MongoDB numeric bound `> 0`; helper finite check and 3-letter uppercase currency validation | Verify payment amount equals the expected appointment charge/policy in service layer (not enforced by helper) |
 | 10 | `transactionId` must be unique | Unique `transactionId_1`; helper trims input | Generate collision-resistant IDs and handle duplicate-key errors idempotently; gateway pair is not unique |
-| 11 | Prescription must not be duplicated for an appointment | Unique `appointmentId_1` | Verify appointment exists, is completed/eligible, and patient/doctor match before creating; `createPrescription()` does not perform these checks |
-| 12 | Patient must not review the same appointment more than once | Unique `appointmentId_1`; helper requires existing completed appointment | Verify patient/doctor match the appointment; handle duplicate-key errors; direct inserts bypass the completion check |
+| 11 | Prescription must be unique per appointment and issued by the assigned doctor for an eligible appointment | Unique `appointmentId_1`; `createPrescription()` verifies appointment exists with status `in_progress` or `completed`, patient User/role matches, doctor User/operator matches through `doctorProfiles.userId`, and pre-checks for an existing prescription | Unique index remains the race guard; direct writes bypass helpers; appointment status transitions and authorization remain service-layer |
+| 12 | Patient must not review an appointment more than once and only after completion | Unique `appointmentId_1`; `createReview()` verifies appointment exists, has `status: "completed"`, and matches patient User/role and doctor User/operator through `doctorProfiles.userId` | Handle duplicate-key errors; direct inserts bypass completion/participant checks; review aggregate updates remain service-layer |
 | 13 | Review rating must be an integer 1–5 | MongoDB `bsonType: "int"` with min 1/max 5; helper checks integer range | None for stored reviews; API must reject non-integer JSON numbers before insert |
-| 14 | Notification recipient must be a valid User | Required ObjectId | Check User exists and is authorized for the referenced event in the notification-producing service |
+| 14 | Notification recipient and optional sender must be valid Users | `createNotification()` verifies recipient User exists and sender User exists when supplied | Check recipient/sender authorization for the referenced event in the notification-producing service; `relatedId` existence is not helper-checked |
 | 15 | Notification read state must be consistent | MongoDB `$expr` enforces `isRead`/`readAt` pairing; helper enforces same | Mark-read operations must update `isRead`, `readAt`, and `updatedAt` atomically |
 | 16 | Payment `gatewayResponse` must not contain sensitive data | `createPayment()` sanitizer only | Direct writes bypass sanitizer; restrict database credentials or route all writes through service code |
 | 17 | Notifications must not contain sensitive content | `createNotification()` best-effort card/credential/private-key guard; schema rejects extra fields | Use generic templates; do not place medical details or secrets in title/message; direct writes bypass guard |
@@ -604,14 +606,34 @@ The four dashed notification relationships are polymorphic alternatives: one not
 
 ### 7.1 Atomicity and Transaction Boundaries
 
-MongoDB document validation and unique indexes protect individual documents and index keys, not multi-document workflows. Future services must treat the following as atomic units using MongoDB transactions or carefully designed single-document conditional updates with duplicate-key handling:
+MongoDB document validation and unique indexes protect individual documents and index keys, not multi-document workflows. Helper validations run before insert and therefore cannot by themselves close concurrency races. Future services must treat the following as atomic units using MongoDB transactions or carefully designed single-document conditional updates with duplicate-key handling:
 
-- Slot booking: re-check slot availability, insert the active appointment, and set/update slot status. The partial unique index is the final guard against double-booking.
+- Slot booking: re-check slot availability, reserve/update slot status, insert the active appointment, and set any related state. The partial unique index is the final guard against a second active appointment, but it does not synchronize `slots.status` or roll back a partially applied workflow.
 - Payment confirmation: update the payment status/timestamps and the appointment's `paymentStatus`; ensure at most one successful payment through idempotency keys/conditional updates.
 - Cancellation/rescheduling: release or reserve slots, update appointment state, and create notification records.
-- Prescription creation: verify completed appointment/patient/doctor consistency and rely on the unique appointment index.
+- Prescription creation: verify eligible appointment/patient/doctor consistency, insert prescription, and rely on the unique appointment index as the race guard.
 - Review creation: verify completed appointment, insert review, and update doctor aggregate counts/ratings.
 - Notification read state: single atomic update setting `isRead`, `readAt`, and `updatedAt` together.
+
+### 7.2 Appointment/Slot Consistency and Double-Booking Prevention
+
+`createAppointment()` performs these pre-insert checks: the patient is an existing patient User, the doctor is an existing DoctorProfile, any supplied clinic exists and is active and assigned to the doctor, the slot exists and is `available`, the slot belongs to the same doctor, any clinic-specific slot matches the appointment clinic, and appointment date/time/mode/fee match the slot. The partial unique index `slotId_1_active_unique` guarantees at most one appointment with status `pending`, `confirmed`, or `in_progress` per `slotId`.
+
+These checks and the unique index are necessary but not sufficient for a safe booking workflow by themselves:
+
+- Two concurrent requests can both read `slot.status: "available"` before either inserts. The unique index rejects the second active appointment insert, but the losing request must handle duplicate-key/transaction errors and must not leave stale slot status.
+- Updating `slots.status` to `booked` in a separate write from the appointment insert can leave the two collections inconsistent if one operation succeeds and the other fails.
+- Completed/cancelled appointments deliberately release the partial-unique index key so the slot can be rebooked; the slot status must be synchronized to `available` when appropriate.
+- Direct database writes can bypass helper checks entirely.
+
+Recommended future booking strategy (not implemented yet; no booking API exists in scope):
+
+1. Start a MongoDB session/transaction for the multi-document workflow.
+2. Atomically claim the slot with a conditional single-document update, for example `findOneAndUpdate({ _id: slotId, status: "available", doctorId }, { $set: { status: "booked", updatedAt: now } })`. If it matches no document, return a slot-unavailable/conflict error without inserting an appointment.
+3. Within the same transaction, insert the appointment (relying on `createAppointment()` checks plus the partial unique index as the final invariant guard). If the insert fails, abort the transaction so the slot claim rolls back.
+4. Commit only after both writes succeed.
+
+Where a transaction is not used, a single-document conditional slot reservation can act as a lock, but the workflow still needs an explicit compensation/rollback path for a failed appointment insert and a unique reservation token to avoid releasing another request's reservation. Rescheduling and cancellation should similarly move the slot and appointment states together atomically. No claim of race-free booking is made until this service-layer workflow and integration tests exist.
 
 ## 8. Security and Data Quality
 
@@ -639,6 +661,12 @@ MongoDB document validation and unique indexes protect individual documents and 
 
 - **Email uniqueness is case-sensitive at the index level.** `createUser()` lowercases email, but direct writes can store uppercase variants, allowing case-variant duplicates. Service-layer enforcement or a controlled migration to a normalized/collated unique index is required.
 - **Helper normalization is not a database guarantee.** Direct inserts can bypass trimming, lowercase normalization, blank-to-null conversion, default values, and helper-only checks. Required timestamps and required fields must be supplied on direct inserts.
+- **Cross-collection integrity is helper-level, not database-level.** `createDoctorProfile()`, `createSlot()`, `createAppointment()`, `createPayment()`, `createPrescription()`, `createReview()`, and `createNotification()` validate references and relationships before insert, and `updateDoctorProfileClinicIds()` validates clinic assignments. Direct inserts/updates and future non-helper write paths bypass these checks because MongoDB has no foreign keys.
+- **Helper checks are not concurrency controls.** Read-then-insert validation can race with concurrent writes. Unique/partial unique indexes are the final guards for profile ownership, active slot booking, prescription-per-appointment, and review-per-appointment; duplicate-key errors and atomic workflows must still be handled by services.
+- **Booking/slot state is not transactional yet.** `createAppointment()` verifies an available slot and matching details, but checking `slots.status` and inserting the appointment are separate operations until a service implements the reservation/transaction strategy in section 7.2. A slot's `status` is not tied to appointment existence by the schema.
+- **Prescription eligibility is policy-limited.** `createPrescription()` allows `in_progress` and `completed` appointments and rejects other statuses; future clinical workflow may refine eligible statuses and authorization rules. A prescription pre-check reduces duplicate attempts, but the unique `appointmentId_1` index is the final guard.
+- **Payment amount is validated as positive but not compared to appointment charge.** `createPayment()` verifies appointment existence and patient ownership; amount/currency match against the expected appointment fee or payment policy remains service-layer work.
+- **Notification related entity existence is not checked.** Recipient and optional sender existence are validated, but `relatedId`/`relatedModel` target existence and paired event semantics remain service-layer responsibilities.
 - **Status/field consistency is mostly service-layer.** Examples: appointment `cancelledBy`/`cancellationReason`/`completedAt` are not tied to `status`; payment `paidAt`/`refundedAt` are not tied to `status`; a slot's `status` is not tied to appointment existence.
 - **Clinic opening hours** validate weekday keys and `HH:MM` format only. There is no `open < close` check and no representation for split/overnight hours; service validation must enforce ordering or the schema must be extended later.
 - **DoctorProfile pricing/experience counts** use BSON `number` without integer enforcement for `experienceYears`, `consultationFee`, and `totalReviews`; only `reviews.rating` is restricted to BSON `int`.
@@ -658,29 +686,40 @@ MongoDB document validation and unique indexes protect individual documents and 
 - Database-enforced time ranges for slots and appointments (`endTime > startTime`).
 - Database-enforced read-state consistency for notifications (`isRead`/`readAt`).
 - Centralized enums for user role/status, doctor verification, slot/appointment modes and statuses, payment gateways/statuses, and notification types/related models.
-- Doctor-clinic assignment checks for existence, active status, and duplicate IDs in the doctor profile helper.
-- Review eligibility check for existing completed appointments in `createReview()`.
+- Doctor-clinic assignment checks for existence, active status, and duplicate IDs in the doctor profile helper, plus reusable `checkDoctorClinicAssignment()` for slots and appointments.
+- Cross-collection relationship validation in insert helpers:
+  - `createDoctorProfile()` verifies an existing operator User and prevents duplicate profiles.
+  - `createSlot()` verifies DoctorProfile existence and optional clinic existence/active status/doctor assignment.
+  - `createAppointment()` verifies patient User/role, DoctorProfile, optional clinic assignment, and Slot existence/availability/doctor/clinic/date/time/mode/fee consistency.
+  - `createPayment()` verifies patient User/role and appointment existence/ownership.
+  - `createPrescription()` verifies appointment eligibility (`in_progress`/`completed`), patient/doctor match via `doctorProfiles.userId`, and duplicate-prevention pre-check.
+  - `createReview()` verifies completed appointment and patient/doctor match via `doctorProfiles.userId`.
+  - `createNotification()` verifies recipient and optional sender User existence.
 - Payment gateway-response sanitization and notification sensitive-content screening in their insert helpers.
+- Focused automated tests for relationship validation and unique-index preservation, using Node's built-in test runner with an isolated in-memory fake collection layer (no MongoDB connection).
 
 ### 9.2 Partially Implemented / Operational Limitations
 
-- Referential integrity is partial: ObjectId types and select helper checks exist, but no database foreign keys; most cross-collection references are not validated by helpers.
-- Active-clinic enforcement applies only when assigning `clinicIds`; later clinic deactivation does not cascade or invalidate existing links.
-- Cross-field business state (appointment lifecycle, payment lifecycle, slot status, aggregate ratings, notification read updates) is not enforced by validators.
-- Helper-only protections (sanitization, sensitive-content guard, normalization, defaults) do not apply to direct collection writes.
-- Case-insensitive email uniqueness and `open < close` opening-hours ordering are not enforced.
+- Referential integrity is partial: ObjectId types, cross-collection helper validation on inserts, and unique/partial unique indexes exist, but no database foreign keys exist and direct writes bypass helpers.
+- Relationship validation is limited to the implemented create helpers plus `updateDoctorProfileClinicIds()`; future update/delete workflows must revalidate relationships and handle cascade/restrict decisions.
+- Active-clinic enforcement applies only when assigning `clinicIds` or creating slots/appointments; later clinic deactivation does not cascade or invalidate existing links.
+- Cross-field business state (appointment lifecycle, payment lifecycle, slot status synchronization, aggregate ratings, notification read updates) is not enforced by validators.
+- Helper-only protections (relationship checks, sanitization, sensitive-content guard, normalization, defaults) do not apply to direct collection writes.
+- Double-booking prevention still requires the future atomic reservation/transaction workflow in section 7.2; helper checks and the partial unique index alone do not synchronize slot status or handle compensation.
+- Payment amount/currency are validated for format/positivity but not matched against appointment fee expectations.
+- Case-insensitive email uniqueness, `open < close` opening-hours ordering, and `cancelledBy` existence are not enforced.
 - Existing collection validator upgrades and index removals require manual migration work; legacy indexes `slots.doctorId_1_date_1_status_1` and `reviews.patientId_1` should be dropped only after their replacement indexes are built and verified.
-- No test script/framework exists in `server/package.json` or the root `package.json`; verification is performed with type checking, lint, build, and disposable-database model/index checks.
+- Automated tests use an in-memory fake collection layer (`npm --prefix server test`), so they verify helper behavior and index definitions without exercising real MongoDB validator/index/transaction behavior. No live integration tests or local MongoDB instance are available.
 
 ### 9.3 Requires Future Service-Layer Implementation
 
 - Authentication and password hashing/verification; never store or return plaintext passwords or `passwordHash` in responses.
 - Authorization and field-level projections for users, doctors, patients, clinics, appointments, prescriptions, reviews, and notifications.
-- User/doctor/patient/clinic/slot existence and ownership validation when creating or updating dependent records.
-- Atomic booking/rescheduling/cancellation flows, slot status synchronization, and double-booking error handling around the partial unique index.
-- Payment initiation/confirmation/refund flows, idempotency, one-successful-payment policy per appointment, gateway transaction reconciliation, and appointment `paymentStatus` synchronization.
-- Appointment completion workflow and eligibility checks before prescription creation.
-- Review creation validation of patient/doctor ownership and aggregate rating updates on `doctorProfiles`.
-- Notification producers, read/unread update operation, delivery channels, and recipient-scoped API queries.
-- Clinic opening-hours ordering validation, email normalization strategy, and any future Department–Doctor linkage.
+- Relationship revalidation for future update/delete/status-transition flows and cascade/restrict policy for deactivated clinics, changed user roles, or deleted referenced records.
+- Atomic booking/rescheduling/cancellation flows, slot status synchronization, and duplicate-key/conflict handling around the partial unique index (section 7.2).
+- Payment initiation/confirmation/refund flows, idempotency, one-successful-payment policy per appointment, appointment-fee/currency matching policy, gateway transaction reconciliation, and appointment `paymentStatus` synchronization.
+- Appointment completion/cancellation workflow, prescription status-transition policy, and doctor-patient authorization beyond helper-level identity matching.
+- Review aggregate rating/count updates on `doctorProfiles` and duplicate-key handling for concurrent review creation.
+- Notification producers, related-entity consistency checks, read/unread update operation, delivery channels, and recipient-scoped API queries.
+- Clinic opening-hours ordering validation, email normalization strategy, `cancelledBy` existence/state handling, and any future Department–Doctor linkage.
 - Migration tooling for validator updates, case-insensitive email decisions, and safe index lifecycle management.

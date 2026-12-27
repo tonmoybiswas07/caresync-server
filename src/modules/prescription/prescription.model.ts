@@ -1,7 +1,11 @@
 import { ObjectId, type Collection, type Db } from "mongodb";
 import { getDatabase } from "../../config/database.js";
+import { getAppointmentCollection } from "../appointment/appointment.model.js";
+import { getDoctorProfileCollection } from "../doctor-profile/doctor-profile.model.js";
+import { getUserCollection } from "../user/user.model.js";
 import {
   PRESCRIPTION_COLLECTION_NAME,
+  PRESCRIPTION_ELIGIBLE_APPOINTMENT_STATUSES,
   prescriptionCollectionValidator,
   prescriptionIndexes,
   type CreatePrescriptionInput,
@@ -11,6 +15,7 @@ import {
 
 export {
   PRESCRIPTION_COLLECTION_NAME,
+  PRESCRIPTION_ELIGIBLE_APPOINTMENT_STATUSES,
   PRESCRIPTION_NON_BLANK_PATTERN,
   prescriptionCollectionValidator,
   prescriptionIndexes,
@@ -49,6 +54,16 @@ export const PRESCRIPTION_VALIDATION_ERROR_CODES = [
   "INVALID_ADVICE",
   "INVALID_FOLLOW_UP_DATE",
   "INVALID_NOTES",
+  "APPOINTMENT_NOT_FOUND",
+  "APPOINTMENT_NOT_ELIGIBLE",
+  "PATIENT_NOT_FOUND",
+  "INVALID_PATIENT_ROLE",
+  "DOCTOR_NOT_FOUND",
+  "INVALID_DOCTOR_ROLE",
+  "DOCTOR_PROFILE_NOT_FOUND",
+  "PATIENT_APPOINTMENT_MISMATCH",
+  "DOCTOR_APPOINTMENT_MISMATCH",
+  "PRESCRIPTION_ALREADY_EXISTS",
 ] as const;
 export type PrescriptionValidationErrorCode =
   (typeof PRESCRIPTION_VALIDATION_ERROR_CODES)[number];
@@ -277,6 +292,114 @@ function normalizeFollowUpDate(value: unknown): Date | null {
   return new Date(value.getTime());
 }
 
+async function assertAppointmentEligibleForPrescription(
+  appointmentId: ObjectId,
+  patientId: ObjectId,
+  doctorId: ObjectId,
+  database: Db,
+): Promise<void> {
+  const appointment = await getAppointmentCollection(database).findOne(
+    { _id: appointmentId },
+    { projection: { _id: 1, patientId: 1, doctorId: 1, status: 1 } },
+  );
+  if (!appointment) {
+    throw new PrescriptionValidationError(
+      "APPOINTMENT_NOT_FOUND",
+      "appointmentId",
+      "appointmentId does not reference an existing Appointment.",
+    );
+  }
+  if (
+    !(PRESCRIPTION_ELIGIBLE_APPOINTMENT_STATUSES as readonly string[]).includes(
+      appointment.status,
+    )
+  ) {
+    throw new PrescriptionValidationError(
+      "APPOINTMENT_NOT_ELIGIBLE",
+      "appointmentId",
+      `Prescriptions can only be issued for appointments with status: ${PRESCRIPTION_ELIGIBLE_APPOINTMENT_STATUSES.join(", ")} (current status: ${appointment.status}).`,
+    );
+  }
+
+  if (!appointment.patientId.equals(patientId)) {
+    throw new PrescriptionValidationError(
+      "PATIENT_APPOINTMENT_MISMATCH",
+      "patientId",
+      "patientId must match the referenced appointment's patient.",
+    );
+  }
+  const patient = await getUserCollection(database).findOne(
+    { _id: patientId },
+    { projection: { _id: 1, role: 1 } },
+  );
+  if (!patient) {
+    throw new PrescriptionValidationError(
+      "PATIENT_NOT_FOUND",
+      "patientId",
+      "patientId does not reference an existing User.",
+    );
+  }
+  if (patient.role !== "patient") {
+    throw new PrescriptionValidationError(
+      "INVALID_PATIENT_ROLE",
+      "patientId",
+      "patientId must reference a User with the patient role.",
+    );
+  }
+
+  // appointment.doctorId references doctorProfiles._id, while the prescription
+  // stores the doctor's users._id. Map through the unique doctorProfiles.userId.
+  const doctorProfile = await getDoctorProfileCollection(database).findOne(
+    { _id: appointment.doctorId },
+    { projection: { _id: 1, userId: 1 } },
+  );
+  if (!doctorProfile) {
+    throw new PrescriptionValidationError(
+      "DOCTOR_PROFILE_NOT_FOUND",
+      "doctorId",
+      "The referenced appointment's DoctorProfile could not be found.",
+    );
+  }
+  if (!doctorProfile.userId.equals(doctorId)) {
+    throw new PrescriptionValidationError(
+      "DOCTOR_APPOINTMENT_MISMATCH",
+      "doctorId",
+      "doctorId must reference the User who owns the appointment's DoctorProfile.",
+    );
+  }
+
+  const doctorUser = await getUserCollection(database).findOne(
+    { _id: doctorId },
+    { projection: { _id: 1, role: 1 } },
+  );
+  if (!doctorUser) {
+    throw new PrescriptionValidationError(
+      "DOCTOR_NOT_FOUND",
+      "doctorId",
+      "doctorId does not reference an existing User.",
+    );
+  }
+  if (doctorUser.role !== "operator") {
+    throw new PrescriptionValidationError(
+      "INVALID_DOCTOR_ROLE",
+      "doctorId",
+      "doctorId must reference a User with the operator role.",
+    );
+  }
+
+  const existingPrescription = await getPrescriptionCollection(database).findOne(
+    { appointmentId },
+    { projection: { _id: 1 } },
+  );
+  if (existingPrescription) {
+    throw new PrescriptionValidationError(
+      "PRESCRIPTION_ALREADY_EXISTS",
+      "appointmentId",
+      "A prescription already exists for this appointment.",
+    );
+  }
+}
+
 async function ensurePrescriptionCollection(database: Db): Promise<void> {
   const collectionExists = await database
     .listCollections({ name: PRESCRIPTION_COLLECTION_NAME }, { nameOnly: true })
@@ -320,12 +443,15 @@ export async function initializePrescriptionModel(
 }
 
 /**
- * Inserts a new prescription after validating ObjectId references, diagnosis,
- * medicines and optional fields. At least one medicine with name, dosage,
- * frequency and duration is required. Optional text fields are trimmed and
- * empty values are stored as null. A second prescription for the same
- * appointment is rejected by the unique appointmentId_1 index (MongoDB error
- * code 11000).
+ * Inserts a new prescription after validating ObjectId references, appointment
+ * eligibility and participant consistency, diagnosis, medicines and optional
+ * fields. The appointment must exist with status in_progress or completed, the
+ * patient must own it, and doctorId must be the User (users._id) owning the
+ * appointment's DoctorProfile (mapped through doctorProfiles.userId). At least
+ * one medicine with name, dosage, frequency and duration is required. Optional
+ * text fields are trimmed and empty values are stored as null. A second
+ * prescription for the same appointment is rejected by both the helper and the
+ * unique appointmentId_1 index (MongoDB error code 11000).
  */
 export async function createPrescription(
   input: CreatePrescriptionInput,
@@ -360,6 +486,8 @@ export async function createPrescription(
     "notes",
     MAX_NOTES_LENGTH,
   );
+
+  await assertAppointmentEligibleForPrescription(appointmentId, patientId, doctorId, db);
 
   const now = new Date();
   const prescription: PrescriptionDocument = {

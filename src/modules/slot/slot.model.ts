@@ -1,6 +1,11 @@
 import { ObjectId, type Collection, type Db } from "mongodb";
 import { getDatabase } from "../../config/database.js";
 import {
+  checkDoctorClinicAssignment,
+  getDoctorProfileCollection,
+  type DoctorClinicAssignmentIssue,
+} from "../doctor-profile/doctor-profile.model.js";
+import {
   SLOT_COLLECTION_NAME,
   SLOT_CONSULTATION_MODES,
   SLOT_DEFAULT_STATUS,
@@ -39,6 +44,10 @@ export const SLOT_VALIDATION_ERROR_CODES = [
   "INVALID_CONSULTATION_FEE",
   "INVALID_CONSULTATION_MODE",
   "INVALID_STATUS",
+  "DOCTOR_NOT_FOUND",
+  "CLINIC_NOT_FOUND",
+  "CLINIC_INACTIVE",
+  "CLINIC_NOT_ASSIGNED",
 ] as const;
 export type SlotValidationErrorCode = (typeof SLOT_VALIDATION_ERROR_CODES)[number];
 
@@ -126,6 +135,28 @@ function normalizeSlotTime(value: unknown, field: "startTime" | "endTime"): stri
   return trimmed;
 }
 
+function throwClinicAssignmentIssue(issue: DoctorClinicAssignmentIssue): never {
+  if (issue === "CLINIC_NOT_FOUND") {
+    throw new SlotValidationError(
+      "CLINIC_NOT_FOUND",
+      "clinicId",
+      "clinicId does not reference an existing Clinic.",
+    );
+  }
+  if (issue === "CLINIC_INACTIVE") {
+    throw new SlotValidationError(
+      "CLINIC_INACTIVE",
+      "clinicId",
+      "Only active clinics can be referenced by a slot.",
+    );
+  }
+  throw new SlotValidationError(
+    "CLINIC_NOT_ASSIGNED",
+    "clinicId",
+    "clinicId must be assigned to the slot's doctor profile.",
+  );
+}
+
 function validateConsultationFee(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
     throw new SlotValidationError(
@@ -179,8 +210,11 @@ export async function initializeSlotModel(database?: Db): Promise<Collection<Slo
 
 /**
  * Inserts a new available slot after validating its references, date, time
- * range, fee, mode and status. Dates are normalized to UTC midnight. Duplicate
- * doctor/date/time slots are rejected by the unique index (MongoDB error code 11000).
+ * range, fee, mode and status. doctorId must reference an existing
+ * DoctorProfile. When clinicId is provided it must reference an existing active
+ * Clinic assigned to that doctor profile. Dates are normalized to UTC midnight.
+ * Duplicate doctor/date/time slots are rejected by the unique index (MongoDB
+ * error code 11000).
  */
 export async function createSlot(
   input: CreateSlotInput,
@@ -222,6 +256,25 @@ export async function createSlot(
       "status",
       `status must be one of: ${SLOT_STATUSES.join(", ")}.`,
     );
+  }
+
+  const doctorProfile = await getDoctorProfileCollection(db).findOne(
+    { _id: doctorId },
+    { projection: { _id: 1, clinicIds: 1 } },
+  );
+  if (!doctorProfile) {
+    throw new SlotValidationError(
+      "DOCTOR_NOT_FOUND",
+      "doctorId",
+      "doctorId does not reference an existing DoctorProfile.",
+    );
+  }
+
+  if (clinicId !== null) {
+    const clinicIssue = await checkDoctorClinicAssignment(doctorProfile, clinicId, db);
+    if (clinicIssue) {
+      throwClinicAssignmentIssue(clinicIssue);
+    }
   }
 
   const now = new Date();
