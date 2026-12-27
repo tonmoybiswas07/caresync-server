@@ -1,13 +1,19 @@
 import { Router } from "express";
+import { createSlotControllers } from "../slot/slot.controller.js";
+import type { SlotServiceDependencies } from "../slot/slot.service.js";
 import { createDoctorControllers } from "./doctor.controller.js";
 import type { DoctorSearchServiceDependencies } from "./doctor.service.js";
 
-export function createDoctorRouter(deps: DoctorSearchServiceDependencies = {}): Router {
-  const router = Router();
-  const controllers = createDoctorControllers(deps);
+export type DoctorRouterOptions = DoctorSearchServiceDependencies & SlotServiceDependencies;
 
-  router.get("/", controllers.list);
-  router.get("/:id", controllers.getById);
+export function createDoctorRouter(deps: DoctorRouterOptions = {}): Router {
+  const router = Router();
+  const doctorControllers = createDoctorControllers(deps);
+  const slotControllers = createSlotControllers(deps);
+
+  router.get("/", doctorControllers.list);
+  router.get("/:doctorId/slots", slotControllers.listPublicByDoctor);
+  router.get("/:id", doctorControllers.getById);
 
   return router;
 }

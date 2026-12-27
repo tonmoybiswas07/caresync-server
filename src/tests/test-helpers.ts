@@ -83,6 +83,9 @@ function valuesEqual(stored: unknown, expected: unknown): boolean {
   if (expected instanceof ObjectId) {
     return stored instanceof ObjectId && stored.equals(expected);
   }
+  if (expected instanceof Date) {
+    return stored instanceof Date && stored.getTime() === expected.getTime();
+  }
   return stored === expected;
 }
 
@@ -117,10 +120,15 @@ function matchesFilter(document: Record<string, unknown>, filter: Record<string,
       if ("$ne" in ops) {
         return !valuesEqual(stored, ops.$ne);
       }
-      if ("$gte" in ops || "$lte" in ops) {
-        if (typeof stored !== "number") return false;
-        if ("$gte" in ops && typeof ops.$gte === "number" && stored < ops.$gte) return false;
-        if ("$lte" in ops && typeof ops.$lte === "number" && stored > ops.$lte) return false;
+      if ("$gte" in ops || "$lte" in ops || "$gt" in ops || "$lt" in ops) {
+        const cmpVal =
+          stored instanceof Date ? stored.getTime() : stored;
+        if (typeof cmpVal !== "number" && typeof cmpVal !== "string") return false;
+        const norm = (v: unknown) => (v instanceof Date ? v.getTime() : v);
+        if ("$gte" in ops && cmpVal < (norm(ops.$gte) as number | string)) return false;
+        if ("$lte" in ops && cmpVal > (norm(ops.$lte) as number | string)) return false;
+        if ("$gt" in ops && cmpVal <= (norm(ops.$gt) as number | string)) return false;
+        if ("$lt" in ops && cmpVal >= (norm(ops.$lt) as number | string)) return false;
         return true;
       }
     }
