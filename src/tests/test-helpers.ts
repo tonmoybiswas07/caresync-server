@@ -1,0 +1,454 @@
+import assert from "node:assert/strict";
+import { ObjectId, type Db, type Document } from "mongodb";
+
+export type SeedDocument = Record<string, unknown> & { _id: ObjectId };
+type Projection = Record<string, 0 | 1>;
+
+export interface UniqueKeySpec {
+  collection: string;
+  fields: string[];
+  transform?: (doc: SeedDocument) => boolean;
+}
+
+interface FakeCollection {
+  findOne(
+    filter: Record<string, unknown>,
+    options?: { projection?: Projection },
+  ): Promise<SeedDocument | null>;
+  find(
+    filter: Record<string, unknown>,
+    options?: { projection?: Projection },
+  ): { toArray(): Promise<SeedDocument[]> };
+  insertOne(document: SeedDocument): Promise<{ acknowledged: true; insertedId: ObjectId }>;
+  findOneAndUpdate(
+    filter: Record<string, unknown>,
+    update: { $set?: Record<string, unknown> },
+  ): Promise<SeedDocument | null>;
+}
+
+export interface TestContext {
+  db: Db;
+  collections: Map<string, SeedDocument[]>;
+  date: Date;
+  ids: {
+    patientId: ObjectId;
+    otherPatientId: ObjectId;
+    doctorUserId: ObjectId;
+    otherDoctorUserId: ObjectId;
+    applicantDoctorUserId: ObjectId;
+    adminUserId: ObjectId;
+    doctorProfileId: ObjectId;
+    otherDoctorProfileId: ObjectId;
+    activeClinicId: ObjectId;
+    secondClinicId: ObjectId;
+    unassignedClinicId: ObjectId;
+    inactiveClinicId: ObjectId;
+    slotId: ObjectId;
+    appointmentId: ObjectId;
+  };
+}
+
+class DuplicateKeyError extends Error {
+  readonly code = 11000;
+
+  constructor(collection: string, fields: string[]) {
+    super(`E11000 duplicate key error in ${collection} on [${fields.join(", ")}]`);
+    this.name = "MongoServerError";
+  }
+}
+
+export function getCollectionDocs(
+  collections: Map<string, SeedDocument[]>,
+  name: string,
+): SeedDocument[] {
+  let docs = collections.get(name);
+  if (!docs) {
+    docs = [];
+    collections.set(name, docs);
+  }
+  return docs;
+}
+
+function valuesEqual(stored: unknown, expected: unknown): boolean {
+  if (expected instanceof ObjectId) {
+    return stored instanceof ObjectId && stored.equals(expected);
+  }
+  return stored === expected;
+}
+
+function matchesFilter(document: SeedDocument, filter: Record<string, unknown>): boolean {
+  return Object.entries(filter).every(([key, condition]) => {
+    if (condition !== null && typeof condition === "object" && "$in" in condition) {
+      const candidates = (condition as { $in?: unknown[] }).$in;
+      if (Array.isArray(candidates)) {
+        return candidates.some((candidate) => valuesEqual(document[key], candidate));
+      }
+    }
+    return valuesEqual(document[key], condition);
+  });
+}
+
+function projectDocument(document: SeedDocument, projection?: Projection): SeedDocument {
+  if (!projection) {
+    return { ...document };
+  }
+  const projected: Record<string, unknown> = {};
+  for (const [key, include] of Object.entries(projection)) {
+    if (include === 1 && key in document) {
+      projected[key] = document[key];
+    }
+  }
+  if (projection._id !== 0 && !("_id" in projected)) {
+    projected._id = document._id;
+  }
+  return projected as SeedDocument;
+}
+
+/**
+ * Creates an isolated in-memory stand-in for a MongoDB Db.
+ * Never connects to MongoDB. Optional uniqueSpecs simulate MongoDB duplicate-key
+ * error code 11000 for unit-testing duplicate handling in isolation.
+ */
+export function createFakeDatabase(
+  collections: Map<string, SeedDocument[]>,
+  uniqueSpecs: readonly UniqueKeySpec[] = [],
+): Db {
+  const fakeDb = {
+    collection(name: string): FakeCollection {
+      const docs = getCollectionDocs(collections, name);
+      const specs = uniqueSpecs.filter((spec) => spec.collection === name);
+
+      return {
+        async findOne(filter, options) {
+          const found = docs.find((document) => matchesFilter(document, filter));
+          return found ? projectDocument(found, options?.projection) : null;
+        },
+        find(filter, options) {
+          const results = docs
+            .filter((document) => matchesFilter(document, filter))
+            .map((document) => projectDocument(document, options?.projection));
+          return {
+            async toArray() {
+              return results;
+            },
+          };
+        },
+        async insertOne(document) {
+          for (const spec of specs) {
+            if (spec.transform && !spec.transform(document)) {
+              continue;
+            }
+            const conflict = docs.some((existing) => {
+              if (spec.transform && !spec.transform(existing)) {
+                return false;
+              }
+              return spec.fields.every((field) => valuesEqual(existing[field], document[field]));
+            });
+            if (conflict) {
+              throw new DuplicateKeyError(name, spec.fields);
+            }
+          }
+          docs.push({ ...document });
+          return { acknowledged: true, insertedId: document._id };
+        },
+        async findOneAndUpdate(filter, update) {
+          const found = docs.find((document) => matchesFilter(document, filter));
+          if (!found) {
+            return null;
+          }
+          Object.assign(found, update.$set ?? {});
+          return { ...found };
+        },
+      };
+    },
+  };
+  return fakeDb as unknown as Db;
+}
+
+export function createTestFixture(uniqueSpecs: readonly UniqueKeySpec[] = []): TestContext {
+  const ids: TestContext["ids"] = {
+    patientId: new ObjectId(),
+    otherPatientId: new ObjectId(),
+    doctorUserId: new ObjectId(),
+    otherDoctorUserId: new ObjectId(),
+    applicantDoctorUserId: new ObjectId(),
+    adminUserId: new ObjectId(),
+    doctorProfileId: new ObjectId(),
+    otherDoctorProfileId: new ObjectId(),
+    activeClinicId: new ObjectId(),
+    secondClinicId: new ObjectId(),
+    unassignedClinicId: new ObjectId(),
+    inactiveClinicId: new ObjectId(),
+    slotId: new ObjectId(),
+    appointmentId: new ObjectId(),
+  };
+  const date = new Date(Date.UTC(2027, 0, 15, 0, 0, 0, 0));
+
+  const users: SeedDocument[] = [
+    { _id: ids.patientId, email: "patient@example.com", role: "patient", status: "active" },
+    { _id: ids.otherPatientId, email: "other@example.com", role: "patient", status: "active" },
+    { _id: ids.doctorUserId, email: "doctor@example.com", role: "operator", status: "active" },
+    { _id: ids.otherDoctorUserId, email: "doctor2@example.com", role: "operator", status: "active" },
+    { _id: ids.applicantDoctorUserId, email: "applicant@example.com", role: "operator", status: "active" },
+    { _id: ids.adminUserId, email: "admin@example.com", role: "admin", status: "active" },
+  ];
+  const doctorProfiles: SeedDocument[] = [
+    {
+      _id: ids.doctorProfileId,
+      userId: ids.doctorUserId,
+      clinicIds: [ids.activeClinicId, ids.secondClinicId],
+    },
+    {
+      _id: ids.otherDoctorProfileId,
+      userId: ids.otherDoctorUserId,
+      clinicIds: [ids.secondClinicId],
+    },
+  ];
+  const clinics: SeedDocument[] = [
+    { _id: ids.activeClinicId, isActive: true },
+    { _id: ids.secondClinicId, isActive: true },
+    { _id: ids.unassignedClinicId, isActive: true },
+    { _id: ids.inactiveClinicId, isActive: false },
+  ];
+  const slots: SeedDocument[] = [
+    {
+      _id: ids.slotId,
+      doctorId: ids.doctorProfileId,
+      clinicId: ids.activeClinicId,
+      date,
+      startTime: "09:00",
+      endTime: "09:30",
+      consultationFee: 500,
+      consultationMode: "online",
+      status: "available",
+    },
+  ];
+  const appointments: SeedDocument[] = [
+    {
+      _id: ids.appointmentId,
+      patientId: ids.patientId,
+      doctorId: ids.doctorProfileId,
+      clinicId: ids.activeClinicId,
+      slotId: ids.slotId,
+      appointmentDate: date,
+      startTime: "09:00",
+      endTime: "09:30",
+      consultationMode: "online",
+      consultationFee: 500,
+      status: "completed",
+    },
+  ];
+
+  const collections = new Map<string, SeedDocument[]>([
+    ["users", users],
+    ["doctorProfiles", doctorProfiles],
+    ["clinics", clinics],
+    ["slots", slots],
+    ["appointments", appointments],
+  ]);
+
+  return {
+    db: createFakeDatabase(collections, uniqueSpecs),
+    collections,
+    date,
+    ids,
+  };
+}
+
+export async function expectCodedError(
+  action: () => Promise<unknown>,
+  name: string,
+  code: string,
+): Promise<void> {
+  await assert.rejects(action, (error: unknown) => {
+    assert.ok(error instanceof Error, "Expected an Error instance.");
+    assert.equal(error.name, name);
+    assert.equal((error as Error & { code?: unknown }).code, code);
+    return true;
+  });
+}
+
+function getBsonType(value: unknown): string {
+  if (value === null) {
+    return "null";
+  }
+  if (value instanceof ObjectId) {
+    return "objectId";
+  }
+  if (value instanceof Date) {
+    return "date";
+  }
+  if (Array.isArray(value)) {
+    return "array";
+  }
+  if (typeof value === "boolean") {
+    return "bool";
+  }
+  if (typeof value === "string") {
+    return "string";
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      return "double";
+    }
+    return Number.isInteger(value) ? "int" : "double";
+  }
+  if (typeof value === "object") {
+    return "object";
+  }
+  return "undefined";
+}
+
+function matchesBsonType(value: unknown, expected: string | string[]): boolean {
+  const candidates = Array.isArray(expected) ? expected : [expected];
+  const actual = getBsonType(value);
+  return candidates.some((candidate) => {
+    if (candidate === "number") {
+      return actual === "int" || actual === "double";
+    }
+    return candidate === actual;
+  });
+}
+
+function itemKey(value: unknown): string {
+  if (value instanceof ObjectId) {
+    return `oid:${value.toHexString()}`;
+  }
+  if (value instanceof Date) {
+    return `date:${value.getTime()}`;
+  }
+  return JSON.stringify(value);
+}
+
+/**
+ * Lightweight offline evaluator for the MongoDB $jsonSchema keywords used by
+ * CareSync's collection validators. Tests schema definitions without a live
+ * MongoDB server; it is not a substitute for MongoDB integration testing.
+ */
+export function validateAgainstJsonSchema(
+  schema: Record<string, unknown>,
+  value: unknown,
+  path = "$",
+): string[] {
+  const errors: string[] = [];
+
+  if ("bsonType" in schema) {
+    const bsonType = schema.bsonType as string | string[];
+    if (!matchesBsonType(value, bsonType)) {
+      errors.push(`${path}: expected bsonType ${JSON.stringify(bsonType)}, got ${getBsonType(value)}`);
+      return errors;
+    }
+  }
+
+  if (value === null) {
+    if ("enum" in schema && !(schema.enum as unknown[]).includes(null)) {
+      errors.push(`${path}: null is not in enum`);
+    }
+    return errors;
+  }
+
+  if ("enum" in schema && Array.isArray(schema.enum)) {
+    if (!schema.enum.includes(value)) {
+      errors.push(`${path}: value ${JSON.stringify(value)} is not in enum`);
+    }
+  }
+
+  if (typeof value === "string") {
+    if (typeof schema.minLength === "number" && value.length < schema.minLength) {
+      errors.push(`${path}: length ${value.length} < minLength ${schema.minLength}`);
+    }
+    if (typeof schema.maxLength === "number" && value.length > schema.maxLength) {
+      errors.push(`${path}: length ${value.length} > maxLength ${schema.maxLength}`);
+    }
+    if (typeof schema.pattern === "string" && !new RegExp(schema.pattern).test(value)) {
+      errors.push(`${path}: does not match pattern ${schema.pattern}`);
+    }
+  }
+
+  if (typeof value === "number") {
+    if (typeof schema.minimum === "number") {
+      if (schema.exclusiveMinimum === true ? value <= schema.minimum : value < schema.minimum) {
+        errors.push(`${path}: value ${value} violates minimum ${schema.minimum}`);
+      }
+    }
+    if (typeof schema.maximum === "number" && value > schema.maximum) {
+      errors.push(`${path}: value ${value} exceeds maximum ${schema.maximum}`);
+    }
+  }
+
+  if (Array.isArray(value)) {
+    if (typeof schema.minItems === "number" && value.length < schema.minItems) {
+      errors.push(`${path}: array length ${value.length} < minItems ${schema.minItems}`);
+    }
+    if (typeof schema.maxItems === "number" && value.length > schema.maxItems) {
+      errors.push(`${path}: array length ${value.length} > maxItems ${schema.maxItems}`);
+    }
+    if (schema.uniqueItems === true) {
+      const seen = new Set<string>();
+      for (const item of value) {
+        const key = itemKey(item);
+        if (seen.has(key)) {
+          errors.push(`${path}: array items must be unique`);
+          break;
+        }
+        seen.add(key);
+      }
+    }
+    if (Array.isArray(schema.items)) {
+      schema.items.forEach((itemSchema, index) => {
+        if (index < value.length) {
+          errors.push(
+            ...validateAgainstJsonSchema(
+              itemSchema as Record<string, unknown>,
+              value[index],
+              `${path}[${index}]`,
+            ),
+          );
+        }
+      });
+    } else if (schema.items && typeof schema.items === "object") {
+      value.forEach((item, index) => {
+        errors.push(
+          ...validateAgainstJsonSchema(
+            schema.items as Record<string, unknown>,
+            item,
+            `${path}[${index}]`,
+          ),
+        );
+      });
+    }
+  }
+
+  if (typeof value === "object" && !Array.isArray(value) && !(value instanceof ObjectId) && !(value instanceof Date)) {
+    const record = value as Record<string, unknown>;
+    const properties = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+    const required = (schema.required ?? []) as string[];
+
+    for (const reqField of required) {
+      if (!(reqField in record) || record[reqField] === undefined) {
+        errors.push(`${path}.${reqField}: required field is missing`);
+      }
+    }
+
+    for (const [key, fieldValue] of Object.entries(record)) {
+      if (fieldValue === undefined) {
+        continue;
+      }
+      if (key in properties) {
+        errors.push(...validateAgainstJsonSchema(properties[key]!, fieldValue, `${path}.${key}`));
+      } else if (schema.additionalProperties === false) {
+        errors.push(`${path}.${key}: additional property is not allowed`);
+      }
+    }
+  }
+
+  return errors;
+}
+
+export function validateCollectionValidator(
+  validator: Document,
+  document: Record<string, unknown>,
+): string[] {
+  const jsonSchema = validator.$jsonSchema as Record<string, unknown>;
+  return validateAgainstJsonSchema(jsonSchema, document);
+}

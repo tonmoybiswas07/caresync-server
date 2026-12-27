@@ -1,5 +1,6 @@
 import { ObjectId, type Collection, type Db } from "mongodb";
 import { getDatabase } from "../../config/database.js";
+import { containsSensitiveContent } from "../../security/sensitive-content.js";
 import { getUserCollection } from "../user/user.model.js";
 import {
   NOTIFICATION_ACTION_URL_MAX_LENGTH,
@@ -39,10 +40,7 @@ export type {
 
 const NAMESPACE_EXISTS_ERROR_CODE = 48;
 const NOTIFICATION_ACTION_URL_REGEX = new RegExp(NOTIFICATION_ACTION_URL_PATTERN);
-const CREDENTIAL_ASSIGNMENT_PATTERN =
-  /\b(?:password|passwd|pwd|passcode|cvv2?|cvc2?|security\s*code|pin|api[\s_-]?key|private[\s_-]?key|secret|access[\s_-]?token|refresh[\s_-]?token|authorization)\b\s*(?:is|[:=])\s*\S+/i;
-const PRIVATE_KEY_MARKER_PATTERN = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
-const DIGIT_RUN_PATTERN = /\d(?:[ -]?\d){12,18}/g;
+const MAX_ACTION_URL_DECODE_PASSES = 3;
 
 export const NOTIFICATION_VALIDATION_ERROR_CODES = [
   "INVALID_RECIPIENT_ID",
@@ -186,16 +184,67 @@ function normalizeRelatedModel(value: unknown): NotificationRelatedModel | null 
   return value as NotificationRelatedModel;
 }
 
+function invalidActionUrl(): NotificationValidationError {
+  return new NotificationValidationError(
+    "INVALID_ACTION_URL",
+    "actionUrl",
+    "actionUrl must be a safe internal path beginning with a single '/' (for example /appointments/123), or null.",
+  );
+}
+
+function hasControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isUnsafeActionPath(path: string): boolean {
+  return (
+    path.includes("//") ||
+    path.includes("\\") ||
+    hasControlCharacter(path) ||
+    /[\s?#]/.test(path) ||
+    path.split("/").some((segment) => segment === "." || segment === "..")
+  );
+}
+
+/**
+ * Repeatedly decodes the path portion (bounded to avoid decode loops) so
+ * percent-encoded separators, dot segments and control characters cannot
+ * smuggle an external/protocol-relative URL or traversal path past the
+ * raw-string pattern checks.
+ */
+function hasUnsafeDecodedActionPath(pathOnly: string): boolean {
+  let current = pathOnly;
+  for (let pass = 0; pass < MAX_ACTION_URL_DECODE_PASSES; pass += 1) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(current);
+    } catch {
+      return true;
+    }
+    if (decoded === current) {
+      return false;
+    }
+    if (isUnsafeActionPath(decoded)) {
+      return true;
+    }
+    current = decoded;
+  }
+  // Still changing after the decode cap: conservatively reject.
+  return true;
+}
+
 function normalizeActionUrl(value: unknown): string | null {
   if (value === undefined || value === null) {
     return null;
   }
   if (typeof value !== "string") {
-    throw new NotificationValidationError(
-      "INVALID_ACTION_URL",
-      "actionUrl",
-      "actionUrl must be a safe internal path beginning with a single '/' (for example /appointments/123), or null.",
-    );
+    throw invalidActionUrl();
   }
 
   const trimmed = value.trim();
@@ -207,15 +256,11 @@ function normalizeActionUrl(value: unknown): string | null {
   const hasUnsafePath =
     trimmed.length > NOTIFICATION_ACTION_URL_MAX_LENGTH ||
     !NOTIFICATION_ACTION_URL_REGEX.test(trimmed) ||
-    pathOnly.includes("//") ||
-    pathOnly.split("/").some((segment) => segment === "." || segment === "..");
+    isUnsafeActionPath(pathOnly) ||
+    hasUnsafeDecodedActionPath(pathOnly);
 
   if (hasUnsafePath) {
-    throw new NotificationValidationError(
-      "INVALID_ACTION_URL",
-      "actionUrl",
-      "actionUrl must be a safe internal path beginning with a single '/' (for example /appointments/123), or null.",
-    );
+    throw invalidActionUrl();
   }
   return trimmed;
 }
@@ -262,51 +307,16 @@ function normalizeReadAt(value: unknown, isRead: boolean): Date | null {
   return new Date(value.getTime());
 }
 
-function passesLuhnCheck(digits: string): boolean {
-  let sum = 0;
-  let shouldDouble = false;
-  for (let index = digits.length - 1; index >= 0; index -= 1) {
-    const digit = digits.charCodeAt(index) - 48;
-    let value = digit;
-    if (shouldDouble) {
-      value *= 2;
-      if (value > 9) {
-        value -= 9;
-      }
-    }
-    sum += value;
-    shouldDouble = !shouldDouble;
-  }
-  return sum % 10 === 0;
-}
-
 /**
  * Best-effort content guard for notification text. Notifications should use
  * short generic templates; full payment card numbers, credential assignments
  * and private keys must never be embedded in title or message.
  */
-function containsSensitiveNotificationContent(text: string): boolean {
-  if (
-    CREDENTIAL_ASSIGNMENT_PATTERN.test(text) ||
-    PRIVATE_KEY_MARKER_PATTERN.test(text)
-  ) {
-    return true;
-  }
-
-  for (const match of text.matchAll(DIGIT_RUN_PATTERN)) {
-    const digits = match[0].replace(/[ -]/g, "");
-    if (digits.length >= 13 && digits.length <= 19 && passesLuhnCheck(digits)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function assertNoSensitiveContent(
   text: string,
   field: "title" | "message",
 ): void {
-  if (containsSensitiveNotificationContent(text)) {
+  if (containsSensitiveContent(text)) {
     throw new NotificationValidationError(
       "SENSITIVE_CONTENT",
       field,

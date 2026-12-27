@@ -11,6 +11,8 @@ export const PAYMENT_DEFAULT_STATUS: PaymentStatus = "pending";
 
 export const PAYMENT_DEFAULT_CURRENCY = "BDT";
 export const PAYMENT_CURRENCY_PATTERN = "^[A-Z]{3}$";
+export const PAYMENT_METHOD_MAX_LENGTH = 100;
+export const PAYMENT_FAILURE_REASON_MAX_LENGTH = 1000;
 
 /** Non-sensitive gateway response metadata. Must never contain card data or credentials. */
 export type PaymentGatewayResponse = Record<string, unknown>;
@@ -112,13 +114,13 @@ export const paymentCollectionValidator: Document = {
       paymentMethod: {
         bsonType: ["string", "null"],
         minLength: 1,
-        maxLength: 100,
+        maxLength: PAYMENT_METHOD_MAX_LENGTH,
         description: "Optional non-sensitive payment method label (for example card or mobile_banking), or null.",
       },
       gatewayResponse: {
         bsonType: ["object", "null"],
         description:
-          "Optional non-sensitive gateway response metadata, or null. Card numbers, CVV/CVC, expiry data, tokens and credentials must never be stored; createPayment() strips sensitive keys recursively.",
+          "Optional non-sensitive gateway response metadata, or null. Card numbers, CVV/CVC, expiry data, tokens and credentials must never be stored; createPayment() strips sensitive keys recursively and rejects sensitive string values, circular references, excessive nesting and oversized payloads.",
       },
       paidAt: {
         bsonType: ["date", "null"],
@@ -131,8 +133,8 @@ export const paymentCollectionValidator: Document = {
       failureReason: {
         bsonType: ["string", "null"],
         minLength: 1,
-        maxLength: 1000,
-        description: "Optional non-sensitive reason for payment failure (max 1000 characters), or null.",
+        maxLength: PAYMENT_FAILURE_REASON_MAX_LENGTH,
+        description: `Optional non-sensitive reason for payment failure (max ${PAYMENT_FAILURE_REASON_MAX_LENGTH} characters), or null.`,
       },
       createdAt: {
         bsonType: "date",

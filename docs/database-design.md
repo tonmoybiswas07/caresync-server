@@ -162,11 +162,11 @@ Timestamps: required application-managed. `createAppointment()` validates cross-
 | `amount` | `number` | Yes | Strictly greater than 0; helper also requires finite |
 | `currency` | `string` | Yes | `^[A-Z]{3}$`; helper default `BDT`, trims and uppercases |
 | `status` | `string` enum | Yes | `pending`, `paid`, `failed`, or `refunded`; helper default `pending` |
-| `paymentMethod` | `string \| null` | No | 1–100 characters or null; non-sensitive label only; helper trims |
-| `gatewayResponse` | `object \| null` | No | Schema only requires object/null. `createPayment()` recursively strips card, CVV, token, credential, and unsafe keys |
+| `paymentMethod` | `string \| null` | No | 1–100 characters or null; non-sensitive label only; helper trims, enforces max length, and rejects sensitive content |
+| `gatewayResponse` | `object \| null` | No | Schema only requires object/null. `createPayment()` recursively strips sensitive/unsafe keys, rejects sensitive string values, circular references, excessive nesting (>10), oversized payloads (>1000 values), and invalid keys/dates/numbers; clones `Date` values |
 | `paidAt` | `Date \| null` | No | Valid Date or null |
 | `refundedAt` | `Date \| null` | No | Valid Date or null |
-| `failureReason` | `string \| null` | No | 1–1000 characters or null; helper trims |
+| `failureReason` | `string \| null` | No | 1–1000 characters or null; helper trims, enforces max length, and rejects sensitive content |
 | `createdAt` | `Date` | Yes | Set by helper |
 | `updatedAt` | `Date` | Yes | Set equal to `createdAt` by helper |
 
@@ -227,7 +227,7 @@ Timestamps: required application-managed. `createReview()` checks that the refer
 
 Timestamps: required application-managed.
 
-`actionUrl` validator pattern: `^(?!.*(?:^|/)\.\.?(?:[/?#]|$))/(?!/)[A-Za-z0-9._~!$&'()*+,;=:@%/?#-]*$`. It allows internal paths beginning with a single `/`, including query/fragment characters, and rejects external URLs, protocol-relative URLs (`//host`), backslash, whitespace, control characters, and `.` / `..` path segments. `createNotification()` additionally rejects `//` anywhere in the path portion; direct inserts only face the schema pattern.
+`actionUrl` validator pattern: `^(?!.*(?:^|/)\.\.?(?:[/?#]|$))/(?!/)[A-Za-z0-9._~!$&'()*+,;=:@%/?#-]*$`. It allows internal paths beginning with a single `/`, including query/fragment characters, and rejects external URLs, protocol-relative URLs (`//host`), backslash, whitespace, control characters, and `.` / `..` path segments. `createNotification()` additionally rejects `//` anywhere in the path portion and performs bounded multi-pass percent-decoding (up to 3 passes) so encoded separators, backslashes, dot segments, control characters, whitespace, `?`, `#`, malformed percent-encoding, or deeply nested encodings cannot bypass validation. Direct inserts only face the schema pattern.
 
 ## 3. Database Indexes Audit
 
@@ -345,10 +345,10 @@ The `create*` helpers normalize inputs before insert, throw typed validation err
 | `createClinic` | `isActive: true`, `images: []`, `facilities: []`, `openingHours: {}`, optional text/location `null` | Trims text/array entries; lowercases `slug` and `email`; blank optional text becomes `null` |
 | `createSlot` | `status: "available"`, `clinicId: null` | Normalizes date to UTC midnight; validates ObjectIds, HH:MM times, `endTime > startTime`, finite fee > 0, mode, status; verifies DoctorProfile exists and, when `clinicId` is supplied, clinic existence/active status/doctor assignment |
 | `createAppointment` | `status: "pending"`, `paymentStatus: "unpaid"`, optional fields `null` | Normalizes date to UTC midnight; validates ObjectIds, HH:MM times, `endTime > startTime`, finite fee > 0, enums; verifies patient User/role, DoctorProfile, optional active clinic/assignment, and Slot existence/`available` status/doctor/clinic/date/time/mode/fee matching |
-| `createPayment` | `status: "pending"`, `currency: "BDT"`, optional fields `null` | Validates ObjectIds, trimmed transaction IDs, enums, finite amount > 0, uppercase 3-letter currency; recursively sanitizes `gatewayResponse`; verifies patient User/role and that the appointment exists and belongs to that patient |
+| `createPayment` | `status: "pending"`, `currency: "BDT"`, optional fields `null` | Validates ObjectIds, trimmed transaction IDs (rejecting empty/whitespace `gatewayTransactionId` with `INVALID_GATEWAY_TRANSACTION_ID`), enums, finite amount > 0, uppercase 3-letter currency; enforces max lengths and runs shared `containsSensitiveContent()` on `paymentMethod`/`failureReason`; recursively sanitizes `gatewayResponse` (stripping sensitive/unsafe keys, rejecting sensitive string values, circular refs, depth > 10, nodes > 1000, key length outside 1–128, non-finite numbers, invalid dates, non-plain objects, and cloning `Date` values); verifies patient User/role and that the appointment exists and belongs to that patient |
 | `createPrescription` | Optional fields `null` | Validates ObjectIds, required non-blank fields, medicine item shape, arrays/limits; verifies appointment exists with status `in_progress` or `completed`, patient User/role matches appointment, doctor User/operator matches the appointment's DoctorProfile via `doctorProfiles.userId`, and no prescription exists for the appointment |
 | `createReview` | `isVisible: true`, optional comment `null` | Validates ObjectIds, integer rating 1–5, comment; verifies appointment exists, is `completed`, and matches patient User/patient role and doctor User/operator via `doctorProfiles.userId` |
-| `createNotification` | `isRead: false`, `readAt: null`, optional fields `null` | Validates ObjectIds, centralized type, non-blank title/message, related model, safe action URL, read-state consistency; verifies recipient User exists and optional sender User exists; runs best-effort sensitive-content check |
+| `createNotification` | `isRead: false`, `readAt: null`, optional fields `null` | Validates ObjectIds, centralized type, non-blank title/message and lengths, related model enum, safe internal `actionUrl` (with bounded multi-pass percent-decoding), read-state consistency; verifies recipient User exists and optional sender User exists; runs shared best-effort `containsSensitiveContent()` guard on `title` and `message` |
 
 ### 5.3 Enum Reference
 
@@ -647,17 +647,28 @@ Where a transaction is not used, a single-document conditional slot reservation 
 ### 8.2 Payment Data
 
 - Payment schema reserves no fields for raw card numbers, CVV/CVC, expiry data, or cardholder credentials.
-- `gatewayResponse` is intentionally open-ended metadata at the schema level. `createPayment()` recursively drops keys matching card/CVV/expiry/token/credential/secret/account-number patterns and unsafe prototype keys, but this sanitizer runs only in the helper. Direct database inserts/updates can store arbitrary object keys permitted by the `object` type; service code must own all writes or the schema/sanitizer must be strengthened in a future migration.
-- `createPayment()` also validates finite values and rejects invalid dates inside the response, but there is no explicit nested size/depth limit beyond MongoDB's document size limit.
+- `gatewayResponse` is intentionally open-ended metadata at the schema level. `createPayment()` recursively drops keys matching card, CVV/CVC/CCV, cryptogram, security code, OTP, expiry/expiration, password/`passwd`/`pwd`, passcode, secret, private/API/access key, token, authorization, auth header, cookie, credential, PIN, PAN, `number`, account/routing number, and IBAN patterns, plus unsafe prototype keys (`__proto__`, `constructor`, `prototype`).
+- `createPayment()` uses the shared `server/src/security/sensitive-content.ts` detector (`containsSensitiveContent()`) to reject string values containing private-key markers, common credential assignments (including `store_passwd`, `api_secret`, `secret_key`, `access_token`, `refresh_token`), Bearer tokens, JWTs, Stripe keys (`sk_`/`pk_`/`rk_` and `whsec_`), AWS access keys (`AKIA...`), or Luhn-valid 13–19 digit card numbers inside `gatewayResponse`, `paymentMethod`, and `failureReason`.
+- `createPayment()` also enforces `paymentMethod` max length (100), `failureReason` max length (1000), max nesting depth (10), max value nodes (1000), key length (1–128), circular-reference rejection, finite numbers only, plain-object/array/Date/ObjectId/primitive values only, and clones `Date` instances. Validation error messages never echo raw input values or sensitive keys.
+- **Security boundary:** these sanitization and content checks run only in `createPayment()`. Direct database inserts/updates bypass them entirely and can store arbitrary keys permitted by the `object` BSON type. Service code must route all payment writes through `createPayment()` (or future vetted update helpers), restrict direct database credentials, and avoid logging raw gateway payloads.
 
 ### 8.3 Medical and Sensitive Content
 
 - Sensitive medical content is intentionally stored only where needed: `appointments.reasonForVisit`/`symptoms`, prescription diagnosis/medicines/tests/advice/notes, review comments, and doctor professional/license data. No model copies a full patient profile into another collection.
 - Notifications store only references and bounded title/message text; they do not embed profile copies or arbitrary metadata. Schema rejects extra fields such as `password`, `cardNumber`, `metadata`, or `medicalNotes`.
-- `createNotification()` blocks Luhn-valid 13–19 digit card-number patterns, common credential-assignment phrases, and private-key markers. This is best-effort and cannot detect all medical details in free text; notification producers must use generic templates.
+- `createNotification()` reuses the shared `containsSensitiveContent()` guard from `server/src/security/sensitive-content.ts` to block Luhn-valid card numbers, credential assignments, Bearer/JWT/provider tokens, and private-key markers in `title` and `message`. This is best-effort and cannot detect all medical details or arbitrary secrets in free text; notification producers must use generic templates.
 - No field-level encryption, access control, audit logging, redaction, or projection rules exist at the database layer. Future APIs must authorize recipients/patients/doctors, return minimum necessary fields, and prevent medical data from leaking through logs or broad queries.
 
-### 8.4 Validation and Data Quality Observations
+### 8.4 Enforcement Boundaries by Layer
+
+| Layer | Enforced in CareSync today | NOT enforced by this layer |
+| --- | --- | --- |
+| **A. Schema-level validation** (`$jsonSchema` + `$expr`, `strict`/`error`) | Required fields, BSON types, `additionalProperties: false`, string lengths/regexes, numeric bounds, integer `reviews.rating`, enums, `clinicIds` `uniqueItems`, `endTime > startTime`, notification `isRead`/`readAt` consistency. Applies to all writes including direct DB inserts/updates (once collection validator is installed). | Cross-collection existence/ownership/role checks, trimming/normalization, sensitive-content scanning, recursive `gatewayResponse` sanitization, multi-pass URL decoding, `open < close` opening hours, password hash verification, concurrency locking. |
+| **B. Helper-level validation** (`create*`, `updateDoctorProfileClinicIds()`, `sensitive-content.ts`) | Normalization/trimming/defaults, UTC midnight date normalization, `gatewayTransactionId` non-empty check, `paymentMethod`/`failureReason` length + sensitive-content checks, recursive `gatewayResponse` sanitization & limits, multi-pass `actionUrl` decoding, notification sensitive-content guard, pre-insert cross-collection existence/role/ownership/slot-consistency checks. | Direct database writes bypassing helpers, future update/delete paths, atomic multi-document state changes, concurrency races (check-then-insert is not a lock), appointment-fee vs payment-amount matching, `relatedId` existence, `cancelledBy` existence. |
+| **C. Service-level validation** (future API/workflow layer — not implemented yet) | *None yet* (only `GET /api/health` exists). Must own auth/authorization, password hashing, atomic booking/rescheduling/cancellation transactions, `slots.status` sync, idempotency, payment amount/policy matching, gateway reconciliation, review aggregate updates, notification producers, and response projections. | — |
+| **D. Database index enforcement** | Uniqueness (`users.email_1`, `doctorProfiles.userId_1`, `departments.name_1`/`slug_1`, `clinics.slug_1`, `slots.doctorId_1_date_1_startTime_1_endTime_1`, `payments.transactionId_1`, `prescriptions.appointmentId_1`, `reviews.appointmentId_1`), partial uniqueness (`appointments.slotId_1_active_unique` for active statuses), multikey/2dsphere/compound query indexes. | Foreign keys across collections, case-insensitive email uniqueness (index is case-sensitive), overlapping non-identical slot time ranges, multi-document rollback or `slots.status` synchronization. |
+
+### 8.5 Validation and Data Quality Observations
 
 - **Email uniqueness is case-sensitive at the index level.** `createUser()` lowercases email, but direct writes can store uppercase variants, allowing case-variant duplicates. Service-layer enforcement or a controlled migration to a normalized/collated unique index is required.
 - **Helper normalization is not a database guarantee.** Direct inserts can bypass trimming, lowercase normalization, blank-to-null conversion, default values, and helper-only checks. Required timestamps and required fields must be supplied on direct inserts.
@@ -695,10 +706,33 @@ Where a transaction is not used, a single-document conditional slot reservation 
   - `createPrescription()` verifies appointment eligibility (`in_progress`/`completed`), patient/doctor match via `doctorProfiles.userId`, and duplicate-prevention pre-check.
   - `createReview()` verifies completed appointment and patient/doctor match via `doctorProfiles.userId`.
   - `createNotification()` verifies recipient and optional sender User existence.
-- Payment gateway-response sanitization and notification sensitive-content screening in their insert helpers.
-- Focused automated tests for relationship validation and unique-index preservation, using Node's built-in test runner with an isolated in-memory fake collection layer (no MongoDB connection).
+- Payment gateway-response sanitization (recursive key stripping, sensitive-content rejection, depth/node/key-length limits, circular-reference protection, `Date` cloning), `paymentMethod`/`failureReason` length and sensitive-content checks, and notification URL multi-pass decode + shared sensitive-content screening in their insert helpers (`server/src/security/sensitive-content.ts`).
+- Automated tests using Node's built-in test runner (`node --import tsx --test src/tests/*.test.ts`) with an isolated in-memory fake collection layer and offline JSON Schema evaluator (no MongoDB connection):
+  - `server/src/tests/relationship-validation.test.ts` — cross-collection relationship and unique-index safety tests.
+  - `server/src/tests/model-validation.test.ts` — validation tests for all 10 models, validator strictness, and all 40 index definitions.
+  - `server/src/tests/security-hardening.test.ts` — sensitive-content detector, payment sanitization/transaction validation, and notification URL/content/reference/read-state security tests.
+  - `server/src/tests/test-helpers.ts` — shared isolated fake DB fixture (with simulated error code 11000 unique-key support) and lightweight `$jsonSchema` evaluator.
 
-### 9.2 Partially Implemented / Operational Limitations
+### 9.2 Automated Test Execution and Environment
+
+Run from the repository root or from `server/`:
+
+```bash
+# From repo root
+npm test
+
+# Or directly in server/
+npm --prefix server test
+npm --prefix server run typecheck
+npm --prefix server run lint
+npm --prefix server run build
+```
+
+- **Environment requirements:** Node.js `>=20.9.0` and installed `server/` dependencies (`npm install --prefix server`). No `.env` file, network access, or MongoDB instance is required.
+- **Safety & isolation:** Tests never connect to production or external MongoDB databases, never read environment secrets, and operate on fresh per-test in-memory fixtures so execution order does not matter.
+- **Known test limitation:** Because tests run against an in-memory fake database and a lightweight offline `$jsonSchema` evaluator, they do not exercise live MongoDB server behavior (such as real `$expr` execution, real `2dsphere` geospatial queries, real duplicate-key races, or multi-document transactions).
+
+### 9.3 Partially Implemented / Operational Limitations
 
 - Referential integrity is partial: ObjectId types, cross-collection helper validation on inserts, and unique/partial unique indexes exist, but no database foreign keys exist and direct writes bypass helpers.
 - Relationship validation is limited to the implemented create helpers plus `updateDoctorProfileClinicIds()`; future update/delete workflows must revalidate relationships and handle cascade/restrict decisions.
@@ -709,9 +743,9 @@ Where a transaction is not used, a single-document conditional slot reservation 
 - Payment amount/currency are validated for format/positivity but not matched against appointment fee expectations.
 - Case-insensitive email uniqueness, `open < close` opening-hours ordering, and `cancelledBy` existence are not enforced.
 - Existing collection validator upgrades and index removals require manual migration work; legacy indexes `slots.doctorId_1_date_1_status_1` and `reviews.patientId_1` should be dropped only after their replacement indexes are built and verified.
-- Automated tests use an in-memory fake collection layer (`npm --prefix server test`), so they verify helper behavior and index definitions without exercising real MongoDB validator/index/transaction behavior. No live integration tests or local MongoDB instance are available.
+- Automated tests run against an in-memory fake collection layer and lightweight offline `$jsonSchema` evaluator (`npm --prefix server test`, 74 tests across 3 test files), so they verify helper behavior, security sanitization, offline schema rules, and index definitions without exercising real MongoDB validator/`$expr`/index/transaction behavior. No live integration tests or local MongoDB instance are available.
 
-### 9.3 Requires Future Service-Layer Implementation
+### 9.4 Requires Future Service-Layer Implementation
 
 - Authentication and password hashing/verification; never store or return plaintext passwords or `passwordHash` in responses.
 - Authorization and field-level projections for users, doctors, patients, clinics, appointments, prescriptions, reviews, and notifications.
