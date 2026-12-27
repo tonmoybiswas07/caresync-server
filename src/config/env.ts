@@ -49,7 +49,7 @@ if (corsOrigins.length === 0) {
 export const env = {
   nodeEnv,
   isProduction: nodeEnv === "production",
-  port: readPort("PORT", 5000),
+  port: readPort("PORT", 5001),
   mongoUri: readRequired("MONGODB_URI"),
   mongoDbName: readOptional("MONGODB_DB_NAME") ?? "caresync",
   corsOrigins,
