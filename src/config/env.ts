@@ -1,4 +1,9 @@
 import dotenv from "dotenv";
+import {
+  DEFAULT_JWT_ACCESS_EXPIRES_IN,
+  MIN_JWT_SECRET_LENGTH,
+  parseDurationToSeconds,
+} from "../security/jwt.js";
 
 dotenv.config({ quiet: true });
 
@@ -13,6 +18,9 @@ export interface AppEnv {
   readonly mongoDbName: string;
   readonly corsOrigins: readonly string[];
   readonly corsCredentials: boolean;
+  readonly jwtAccessSecret: string;
+  readonly jwtAccessExpiresIn: string;
+  readonly jwtAccessExpiresInSeconds: number;
 }
 
 function readOptional(source: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -80,6 +88,16 @@ function readList(source: NodeJS.ProcessEnv, name: string): string[] {
     .filter(Boolean);
 }
 
+function readJwtAccessSecret(source: NodeJS.ProcessEnv): string {
+  const secret = readRequired(source, "JWT_ACCESS_SECRET");
+  if (secret.length < MIN_JWT_SECRET_LENGTH) {
+    throw new Error(
+      `Invalid JWT_ACCESS_SECRET: must be at least ${MIN_JWT_SECRET_LENGTH} characters long`,
+    );
+  }
+  return secret;
+}
+
 /**
  * Validates and normalizes server environment variables without printing secret values.
  */
@@ -97,6 +115,11 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     );
   }
 
+  const jwtAccessSecret = readJwtAccessSecret(source);
+  const jwtAccessExpiresIn =
+    readOptional(source, "JWT_ACCESS_EXPIRES_IN") ?? DEFAULT_JWT_ACCESS_EXPIRES_IN;
+  const jwtAccessExpiresInSeconds = parseDurationToSeconds(jwtAccessExpiresIn);
+
   return {
     nodeEnv,
     isProduction: nodeEnv === "production",
@@ -105,6 +128,9 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     mongoDbName: readOptional(source, "MONGODB_DB_NAME") ?? "caresync",
     corsOrigins,
     corsCredentials,
+    jwtAccessSecret,
+    jwtAccessExpiresIn,
+    jwtAccessExpiresInSeconds,
   };
 }
 

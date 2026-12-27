@@ -138,6 +138,8 @@ Managed and validated by `loadEnv()` in `server/src/config/env.ts` (never logs s
 | `PORT` | No | `5001` | Integer between `1` and `65535` |
 | `CORS_ORIGIN` | Yes | — | Comma-separated origins; trailing slashes are trimmed |
 | `CORS_CREDENTIALS` | No | `false` | Must be `"true"` or `"false"`; wildcard `*` is rejected when `true` |
+| `JWT_ACCESS_SECRET` | Yes | — | At least `32` characters; used for HS256 access tokens (see `docs/authentication.md`) |
+| `JWT_ACCESS_EXPIRES_IN` | No | `15m` | Positive duration (`s`, `m`, `h`, `d`), max `30d` |
 | `MONGODB_URI` | Yes | — | MongoDB Atlas / server connection string |
 | `MONGODB_DB_NAME` | No | `caresync` | Target database name |
 

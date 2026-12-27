@@ -92,8 +92,20 @@ function projectDocument(document: SeedDocument, projection?: Projection): SeedD
   if (!projection) {
     return { ...document };
   }
+  const entries = Object.entries(projection);
+  const isExclusion = entries.some(([, value]) => value === 0);
+  if (isExclusion && !entries.some(([, value]) => value === 1)) {
+    const projected: Record<string, unknown> = { ...document };
+    for (const [key, value] of entries) {
+      if (value === 0) {
+        delete projected[key];
+      }
+    }
+    return projected as SeedDocument;
+  }
+
   const projected: Record<string, unknown> = {};
-  for (const [key, include] of Object.entries(projection)) {
+  for (const [key, include] of entries) {
     if (include === 1 && key in document) {
       projected[key] = document[key];
     }

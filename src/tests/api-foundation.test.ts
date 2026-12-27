@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
@@ -318,9 +319,11 @@ describe("Global error handler", () => {
 });
 
 describe("Environment validation", () => {
+  const testJwtSecret = randomBytes(32).toString("hex");
   const baseEnv: NodeJS.ProcessEnv = {
     MONGODB_URI: "mongodb://127.0.0.1:27017/caresync_test",
     CORS_ORIGIN: "http://localhost:3000/, https://caresync.vercel.app/",
+    JWT_ACCESS_SECRET: testJwtSecret,
   };
 
   it("loads defaults, normalizes trailing slashes, and parses booleans", () => {
@@ -347,7 +350,10 @@ describe("Environment validation", () => {
   });
 
   it("rejects missing required variables, invalid values, and wildcard with credentials", () => {
-    assert.throws(() => loadEnv({ CORS_ORIGIN: "http://localhost:3000" }), /MONGODB_URI/);
+    assert.throws(
+      () => loadEnv({ CORS_ORIGIN: "http://localhost:3000", JWT_ACCESS_SECRET: testJwtSecret }),
+      /MONGODB_URI/,
+    );
     assert.throws(() => loadEnv({ MONGODB_URI: "mongodb://127.0.0.1:27017" }), /CORS_ORIGIN/);
     assert.throws(() => loadEnv({ ...baseEnv, NODE_ENV: "staging" }), /NODE_ENV/);
     assert.throws(() => loadEnv({ ...baseEnv, PORT: "99999" }), /PORT/);
