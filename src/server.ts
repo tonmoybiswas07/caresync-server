@@ -1,0 +1,71 @@
+import type { Server } from "node:http";
+import { createApp } from "./app.js";
+import { closeDatabase, connectToDatabase } from "./config/database.js";
+import { env } from "./config/env.js";
+
+const SHUTDOWN_TIMEOUT_MS = 10_000;
+
+function registerShutdownHandlers(server: Server): void {
+  let isShuttingDown = false;
+
+  const shutdown = (signal: NodeJS.Signals): void => {
+    if (isShuttingDown) {
+      return;
+    }
+    isShuttingDown = true;
+    console.log(`[server] ${signal} received, shutting down`);
+
+    const forceExitTimer = setTimeout(() => {
+      console.error("[server] Forced shutdown after timeout");
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS);
+    forceExitTimer.unref();
+
+    server.close((closeError) => {
+      clearTimeout(forceExitTimer);
+
+      void closeDatabase()
+        .then(() => {
+          if (closeError) {
+            console.error("[server] Failed to close HTTP server", closeError);
+            process.exit(1);
+          }
+
+          console.log("[server] Shutdown complete");
+          process.exit(0);
+        })
+        .catch((databaseError: unknown) => {
+          console.error("[server] Failed to close database connection", databaseError);
+          process.exit(1);
+        });
+    });
+  };
+
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+async function bootstrap(): Promise<void> {
+  await connectToDatabase();
+  console.log(`[database] Connected to MongoDB database "${env.mongoDbName}"`);
+
+  const app = createApp();
+  const server = app.listen(env.port);
+
+  server.once("listening", () => {
+    console.log(`[server] CareSync API listening on http://localhost:${env.port} (${env.nodeEnv})`);
+  });
+
+  server.once("error", (error: Error) => {
+    console.error("[server] Failed to start HTTP server", error);
+    void closeDatabase().finally(() => process.exit(1));
+  });
+
+  registerShutdownHandlers(server);
+}
+
+bootstrap().catch((error: unknown) => {
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(`[server] Failed to start: ${message}`);
+  void closeDatabase().finally(() => process.exit(1));
+});
