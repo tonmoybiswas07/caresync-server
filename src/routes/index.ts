@@ -6,6 +6,7 @@ import { departmentRouter } from "../modules/department/department.routes.js";
 import { doctorProfileRouter } from "../modules/doctor-profile/doctor-profile.routes.js";
 import { doctorRouter } from "../modules/doctor/doctor.routes.js";
 import { healthRouter, healthV1Router } from "../modules/health/health.routes.js";
+import { notificationRouter } from "../modules/notification/notification.routes.js";
 import { paymentRouter } from "../modules/payment/payment.routes.js";
 import { prescriptionRouter } from "../modules/prescription/prescription.routes.js";
 import { reviewRouter } from "../modules/review/review.routes.js";
@@ -26,6 +27,7 @@ apiV1Router.use("/prescriptions", prescriptionRouter);
 apiV1Router.use("/reviews", reviewRouter);
 apiV1Router.use("/departments", departmentRouter);
 apiV1Router.use("/clinics", clinicRouter);
+apiV1Router.use("/notifications", notificationRouter);
 
 /** Legacy router mounted at /api to preserve existing GET /api/health consumers. */
 export const apiRouter: Router = Router();

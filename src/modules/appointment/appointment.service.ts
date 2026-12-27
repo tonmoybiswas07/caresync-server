@@ -11,6 +11,7 @@ import type { UserRole } from "../user/user.schema.js";
 import { getUserCollection } from "../user/user.model.js";
 import { getClinicCollection } from "../clinic/clinic.model.js";
 import { getDoctorProfileCollection } from "../doctor-profile/doctor-profile.model.js";
+import { emitNotificationSafely } from "../notification/notification.service.js";
 import { getSlotCollection } from "../slot/slot.model.js";
 import { getAppointmentCollection } from "./appointment.model.js";
 import {
@@ -175,7 +176,7 @@ export async function bookAppointment(
     Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0),
   );
 
-  return runInTransaction(deps, async (session) => {
+  const booked = await runInTransaction(deps, async (session) => {
     const slots = getSlotCollection(db);
     const reservedSlot = await slots.findOneAndUpdate(
       {
@@ -293,8 +294,43 @@ export async function bookAppointment(
       throw error;
     }
 
-    return toSafeAppointment(appointment);
+    return {
+      appointment: toSafeAppointment(appointment),
+      doctorUserId: doctorProfile.userId,
+    };
   });
+
+  const dateLabel = booked.appointment.appointmentDate.toISOString().slice(0, 10);
+  const appointmentObjectId = new ObjectId(booked.appointment.id);
+  await Promise.all([
+    emitNotificationSafely(
+      {
+        recipientId: patientId,
+        type: "appointment_booked",
+        title: "Appointment Booked",
+        message: `Your appointment on ${dateLabel} at ${booked.appointment.startTime} has been booked.`,
+        relatedId: appointmentObjectId,
+        relatedModel: "Appointment",
+        actionUrl: `/appointments/${booked.appointment.id}`,
+      },
+      db,
+    ),
+    emitNotificationSafely(
+      {
+        recipientId: booked.doctorUserId,
+        senderId: patientId,
+        type: "appointment_booked",
+        title: "New Appointment Booked",
+        message: `A new appointment has been booked for ${dateLabel} at ${booked.appointment.startTime}.`,
+        relatedId: appointmentObjectId,
+        relatedModel: "Appointment",
+        actionUrl: `/appointments/${booked.appointment.id}`,
+      },
+      db,
+    ),
+  ]);
+
+  return booked.appointment;
 }
 
 export async function listPatientAppointments(
@@ -459,7 +495,7 @@ export async function cancelAppointment(
   const db = resolveDb(deps.database);
   const now = (deps.now ?? (() => new Date()))();
 
-  return runInTransaction(deps, async (session) => {
+  const cancelled = await runInTransaction(deps, async (session) => {
     const appointments = getAppointmentCollection(db);
     const existing = await appointments.findOne({ _id: appointmentId }, { session });
     if (!existing) {
@@ -509,8 +545,39 @@ export async function cancelAppointment(
     }
 
     await releaseSlotIfUnowned(db, existing.slotId, appointmentId, now, session);
-    return toSafeAppointment(updated);
+
+    let notifyRecipientId: ObjectId | null = existing.patientId;
+    if (actor.role === "patient") {
+      const doctorProfile = await getDoctorProfileCollection(db).findOne(
+        { _id: existing.doctorId },
+        { projection: { userId: 1 }, session },
+      );
+      notifyRecipientId = doctorProfile?.userId ?? null;
+    }
+
+    return {
+      appointment: toSafeAppointment(updated),
+      notifyRecipientId,
+    };
   });
+
+  if (cancelled.notifyRecipientId) {
+    await emitNotificationSafely(
+      {
+        recipientId: cancelled.notifyRecipientId,
+        senderId: actor.userId,
+        type: "appointment_cancelled",
+        title: "Appointment Cancelled",
+        message: `Appointment on ${cancelled.appointment.appointmentDate.toISOString().slice(0, 10)} at ${cancelled.appointment.startTime} was cancelled.`,
+        relatedId: appointmentId,
+        relatedModel: "Appointment",
+        actionUrl: `/appointments/${cancelled.appointment.id}`,
+      },
+      db,
+    );
+  }
+
+  return cancelled.appointment;
 }
 
 export async function updateAppointmentStatus(
@@ -523,7 +590,7 @@ export async function updateAppointmentStatus(
   const db = resolveDb(deps.database);
   const now = (deps.now ?? (() => new Date()))();
 
-  return runInTransaction(deps, async (session) => {
+  const updatedAppointment = await runInTransaction(deps, async (session) => {
     const appointments = getAppointmentCollection(db);
     const existing = await appointments.findOne({ _id: appointmentId }, { session });
     if (!existing) {
@@ -585,4 +652,51 @@ export async function updateAppointmentStatus(
 
     return toSafeAppointment(updated);
   });
+
+  const dateLabel = updatedAppointment.appointmentDate.toISOString().slice(0, 10);
+  if (nextStatus === "confirmed") {
+    await emitNotificationSafely(
+      {
+        recipientId: new ObjectId(updatedAppointment.patientId),
+        senderId: actor.userId,
+        type: "appointment_confirmed",
+        title: "Appointment Confirmed",
+        message: `Your appointment on ${dateLabel} at ${updatedAppointment.startTime} has been confirmed.`,
+        relatedId: appointmentId,
+        relatedModel: "Appointment",
+        actionUrl: `/appointments/${updatedAppointment.id}`,
+      },
+      db,
+    );
+  } else if (nextStatus === "completed") {
+    await emitNotificationSafely(
+      {
+        recipientId: new ObjectId(updatedAppointment.patientId),
+        senderId: actor.userId,
+        type: "appointment_completed",
+        title: "Appointment Completed",
+        message: `Your appointment on ${dateLabel} at ${updatedAppointment.startTime} has been marked completed.`,
+        relatedId: appointmentId,
+        relatedModel: "Appointment",
+        actionUrl: `/appointments/${updatedAppointment.id}`,
+      },
+      db,
+    );
+  } else if (nextStatus === "cancelled") {
+    await emitNotificationSafely(
+      {
+        recipientId: new ObjectId(updatedAppointment.patientId),
+        senderId: actor.userId,
+        type: "appointment_cancelled",
+        title: "Appointment Cancelled",
+        message: `Your appointment on ${dateLabel} at ${updatedAppointment.startTime} was cancelled.`,
+        relatedId: appointmentId,
+        relatedModel: "Appointment",
+        actionUrl: `/appointments/${updatedAppointment.id}`,
+      },
+      db,
+    );
+  }
+
+  return updatedAppointment;
 }

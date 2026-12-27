@@ -9,6 +9,7 @@ import { getDatabase, getMongoClient } from "../../config/database.js";
 import { ApiError } from "../../utils/api-error.js";
 import { getAppointmentCollection } from "../appointment/appointment.model.js";
 import { getDoctorProfileCollection } from "../doctor-profile/doctor-profile.model.js";
+import { emitNotificationSafely } from "../notification/notification.service.js";
 import { getUserCollection } from "../user/user.model.js";
 import type { UserRole } from "../user/user.schema.js";
 import { getReviewCollection, type ReviewDocument } from "./review.model.js";
@@ -168,7 +169,7 @@ export async function submitReview(
   const db = resolveDb(deps.database);
   const now = (deps.now ?? (() => new Date()))();
 
-  return runInTransaction(deps, async (session) => {
+  const created = await runInTransaction(deps, async (session) => {
     const appointment = await getAppointmentCollection(db).findOne(
       { _id: input.appointmentId },
       { projection: { _id: 1, patientId: 1, doctorId: 1, status: 1 }, session },
@@ -247,6 +248,22 @@ export async function submitReview(
     await recalculateDoctorRatingAggregates(db, doctorProfile.userId, now, session);
     return toSafeReview(review);
   });
+
+  await emitNotificationSafely(
+    {
+      recipientId: new ObjectId(created.doctorId),
+      senderId: patientId,
+      type: "review_received",
+      title: "New Patient Review",
+      message: `You received a new ${created.rating}-star review for a completed appointment.`,
+      relatedId: new ObjectId(created.id),
+      relatedModel: "Review",
+      actionUrl: `/appointments/${created.appointmentId}`,
+    },
+    db,
+  );
+
+  return created;
 }
 
 export async function listMyReviews(

@@ -35,6 +35,10 @@ interface FakeCollection {
     options?: { returnDocument?: "before" | "after"; projection?: Projection },
   ): Promise<SeedDocument | null>;
   deleteOne(filter: Record<string, unknown>): Promise<{ acknowledged: true; deletedCount: number }>;
+  updateMany(
+    filter: Record<string, unknown>,
+    update: { $set?: Record<string, unknown> },
+  ): Promise<{ acknowledged: true; modifiedCount: number }>;
 }
 
 export interface TestContext {
@@ -394,6 +398,16 @@ export function createFakeDatabase(
           }
           docs.splice(index, 1);
           return { acknowledged: true, deletedCount: 1 };
+        },
+        async updateMany(filter, update) {
+          let modifiedCount = 0;
+          for (const document of docs) {
+            if (matchesFilter(document, filter)) {
+              Object.assign(document, update.$set ?? {});
+              modifiedCount += 1;
+            }
+          }
+          return { acknowledged: true, modifiedCount };
         },
       };
     },

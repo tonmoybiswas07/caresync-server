@@ -3,6 +3,7 @@ import { getDatabase } from "../../config/database.js";
 import { ApiError } from "../../utils/api-error.js";
 import { getAppointmentCollection } from "../appointment/appointment.model.js";
 import { getDoctorProfileCollection } from "../doctor-profile/doctor-profile.model.js";
+import { emitNotificationSafely } from "../notification/notification.service.js";
 import type { UserRole } from "../user/user.schema.js";
 import {
   createPrescription,
@@ -154,6 +155,19 @@ export async function issuePrescription(
         advice: input.advice,
         followUpDate: input.followUpDate,
         notes: input.notes,
+      },
+      db,
+    );
+    await emitNotificationSafely(
+      {
+        recipientId: appointment.patientId,
+        senderId: doctorProfile.userId,
+        type: "prescription_created",
+        title: "Prescription Available",
+        message: "Your doctor has issued a new prescription for your appointment.",
+        relatedId: prescription._id,
+        relatedModel: "Prescription",
+        actionUrl: `/appointments/${appointment._id.toHexString()}`,
       },
       db,
     );

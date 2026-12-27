@@ -41,6 +41,7 @@ export type {
 const NAMESPACE_EXISTS_ERROR_CODE = 48;
 const NOTIFICATION_ACTION_URL_REGEX = new RegExp(NOTIFICATION_ACTION_URL_PATTERN);
 const MAX_ACTION_URL_DECODE_PASSES = 3;
+const HTML_TAG_PATTERN = /<[^>]*>/;
 
 export const NOTIFICATION_VALIDATION_ERROR_CODES = [
   "INVALID_RECIPIENT_ID",
@@ -157,11 +158,11 @@ function normalizeRequiredText(
   }
 
   const trimmed = value.trim();
-  if (trimmed.length === 0 || trimmed.length > maxLength) {
+  if (trimmed.length === 0 || trimmed.length > maxLength || HTML_TAG_PATTERN.test(trimmed)) {
     throw new NotificationValidationError(
       code,
       field,
-      `${field} must be a non-empty string (max ${maxLength} characters).`,
+      `${field} must be a non-empty plain-text string (max ${maxLength} characters).`,
     );
   }
   return trimmed;

@@ -4,6 +4,7 @@ import { getDatabase, getMongoClient } from "../../config/database.js";
 import { env } from "../../config/env.js";
 import { ApiError } from "../../utils/api-error.js";
 import { getAppointmentCollection } from "../appointment/appointment.model.js";
+import { emitNotificationSafely } from "../notification/notification.service.js";
 import { getUserCollection } from "../user/user.model.js";
 import type { UserRole } from "../user/user.schema.js";
 import {
@@ -355,7 +356,7 @@ export async function verifySslCommerzPayment(
     };
   }
 
-  return runInTransaction(deps, async (session) => {
+  const outcome = await runInTransaction(deps, async (session) => {
     const updatedPayment = await payments.findOneAndUpdate(
       { _id: payment._id, status: "pending" },
       {
@@ -415,6 +416,23 @@ export async function verifySslCommerzPayment(
       alreadyProcessed: false,
     };
   });
+
+  if (!outcome.alreadyProcessed && !outcome.heldForReview) {
+    await emitNotificationSafely(
+      {
+        recipientId: payment.patientId,
+        type: "payment_success",
+        title: "Payment Verified",
+        message: `Your payment of ${payment.amount} ${payment.currency} has been verified successfully.`,
+        relatedId: payment._id,
+        relatedModel: "Payment",
+        actionUrl: `/appointments/${payment.appointmentId.toHexString()}`,
+      },
+      db,
+    );
+  }
+
+  return outcome;
 }
 
 export async function handleSslCommerzFailureOrCancel(
@@ -449,7 +467,7 @@ export async function handleSslCommerzFailureOrCancel(
       ? "Payment cancelled by user at SSLCommerz checkout"
       : "Payment failed at SSLCommerz gateway");
 
-  return runInTransaction(deps, async (session) => {
+  const outcome = await runInTransaction(deps, async (session) => {
     const updated = await payments.findOneAndUpdate(
       { _id: payment._id, status: "pending" },
       {
@@ -488,6 +506,23 @@ export async function handleSslCommerzFailureOrCancel(
 
     return { payment: toSafePayment(updated), alreadyProcessed: false };
   });
+
+  if (kind === "failed" && !outcome.alreadyProcessed) {
+    await emitNotificationSafely(
+      {
+        recipientId: payment.patientId,
+        type: "payment_failed",
+        title: "Payment Failed",
+        message: `Your payment of ${payment.amount} ${payment.currency} could not be completed.`,
+        relatedId: payment._id,
+        relatedModel: "Payment",
+        actionUrl: `/appointments/${payment.appointmentId.toHexString()}`,
+      },
+      db,
+    );
+  }
+
+  return outcome;
 }
 
 export async function listMyPayments(
