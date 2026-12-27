@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { adminRouter } from "../modules/admin/admin.routes.js";
 import { appointmentRouter } from "../modules/appointment/appointment.routes.js";
 import { authRouter } from "../modules/auth/auth.routes.js";
 import { clinicRouter } from "../modules/clinic/clinic.routes.js";
@@ -28,6 +29,7 @@ apiV1Router.use("/reviews", reviewRouter);
 apiV1Router.use("/departments", departmentRouter);
 apiV1Router.use("/clinics", clinicRouter);
 apiV1Router.use("/notifications", notificationRouter);
+apiV1Router.use("/admin", adminRouter);
 
 /** Legacy router mounted at /api to preserve existing GET /api/health consumers. */
 export const apiRouter: Router = Router();

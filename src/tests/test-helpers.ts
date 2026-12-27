@@ -226,29 +226,55 @@ function runPipeline(
       if (rows.length === 0) {
         rows = [];
       } else {
-        const grouped: Record<string, unknown> = { _id: groupSpec._id ?? null };
-        for (const [outKey, expr] of Object.entries(groupSpec)) {
-          if (outKey === "_id") continue;
-          if (expr !== null && typeof expr === "object") {
-            const op = expr as Record<string, unknown>;
-            if ("$sum" in op) {
-              grouped[outKey] = rows.reduce(
-                (acc) => acc + (typeof op.$sum === "number" ? op.$sum : 0),
-                0,
-              );
-            } else if ("$avg" in op && typeof op.$avg === "string") {
-              const field = op.$avg.replace(/^\$/, "");
-              const nums = rows
-                .map((row) => row[field])
-                .filter((v): v is number => typeof v === "number");
-              grouped[outKey] =
-                nums.length === 0
-                  ? 0
-                  : nums.reduce((a, b) => a + b, 0) / nums.length;
-            }
+        const buckets = new Map<string, { key: unknown; docs: Record<string, unknown>[] }>();
+        const idSpec = groupSpec._id;
+        for (const row of rows) {
+          const key =
+            typeof idSpec === "string" && idSpec.startsWith("$")
+              ? row[idSpec.slice(1)] ?? null
+              : idSpec ?? null;
+          const bucketId = key instanceof ObjectId ? key.toHexString() : JSON.stringify(key);
+          const existing = buckets.get(bucketId);
+          if (existing) {
+            existing.docs.push(row);
+          } else {
+            buckets.set(bucketId, { key, docs: [row] });
           }
         }
-        rows = [grouped];
+        const groupedRows: Record<string, unknown>[] = [];
+        for (const bucket of buckets.values()) {
+          const grouped: Record<string, unknown> = { _id: bucket.key };
+          for (const [outKey, expr] of Object.entries(groupSpec)) {
+            if (outKey === "_id") continue;
+            if (expr !== null && typeof expr === "object") {
+              const op = expr as Record<string, unknown>;
+              if ("$sum" in op) {
+                if (typeof op.$sum === "number") {
+                  grouped[outKey] = bucket.docs.length * op.$sum;
+                } else if (typeof op.$sum === "string" && op.$sum.startsWith("$")) {
+                  const field = op.$sum.slice(1);
+                  grouped[outKey] = bucket.docs.reduce(
+                    (acc, doc) => acc + (typeof doc[field] === "number" ? doc[field] : 0),
+                    0,
+                  );
+                } else {
+                  grouped[outKey] = 0;
+                }
+              } else if ("$avg" in op && typeof op.$avg === "string") {
+                const field = op.$avg.replace(/^\$/, "");
+                const nums = bucket.docs
+                  .map((row) => row[field])
+                  .filter((v): v is number => typeof v === "number");
+                grouped[outKey] =
+                  nums.length === 0
+                    ? 0
+                    : nums.reduce((a, b) => a + b, 0) / nums.length;
+              }
+            }
+          }
+          groupedRows.push(grouped);
+        }
+        rows = groupedRows;
       }
     } else if ("$project" in stage) {
       const proj = stage.$project as Projection;

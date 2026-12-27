@@ -374,6 +374,28 @@ export async function updateDoctorVerification(
     ]);
   }
 
+  if (nextStatus === "approved") {
+    const missing: string[] = [];
+    if (!existing.professionalTitle.trim()) missing.push("professionalTitle");
+    if (!existing.specialization.trim()) missing.push("specialization");
+    if (existing.qualifications.length === 0) missing.push("qualifications");
+    if (existing.experienceYears < 0) missing.push("experienceYears");
+    if (existing.consultationFee < 0) missing.push("consultationFee");
+    if (existing.languages.length === 0) missing.push("languages");
+    if (!existing.licenseNumber.trim()) missing.push("licenseNumber");
+    if (existing.licenseDocuments.length === 0) missing.push("licenseDocuments");
+    if (missing.length > 0) {
+      throw ApiError.badRequest(
+        "Doctor profile is missing required fields for approval",
+        missing.map((field) => ({
+          field,
+          code: "INCOMPLETE_PROFILE",
+          message: `${field} must be completed before approving this profile`,
+        })),
+      );
+    }
+  }
+
   const setFields: Partial<DoctorProfileDocument> = {
     verificationStatus: nextStatus,
     updatedAt: new Date(),
