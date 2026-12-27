@@ -21,6 +21,11 @@ export interface AppEnv {
   readonly jwtAccessSecret: string;
   readonly jwtAccessExpiresIn: string;
   readonly jwtAccessExpiresInSeconds: number;
+  readonly sslcommerzStoreId?: string;
+  readonly sslcommerzStorePassword?: string;
+  readonly sslcommerzBaseUrl: string;
+  readonly clientUrl: string;
+  readonly serverUrl: string;
 }
 
 function readOptional(source: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -98,6 +103,20 @@ function readJwtAccessSecret(source: NodeJS.ProcessEnv): string {
   return secret;
 }
 
+function readUrl(source: NodeJS.ProcessEnv, name: string, fallback: string): string {
+  const raw = readOptional(source, name) ?? fallback;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`Invalid ${name}: expected a valid URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Invalid ${name}: expected http:// or https:// URL`);
+  }
+  return raw.replace(/\/+$/, "");
+}
+
 /**
  * Validates and normalizes server environment variables without printing secret values.
  */
@@ -119,11 +138,12 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
   const jwtAccessExpiresIn =
     readOptional(source, "JWT_ACCESS_EXPIRES_IN") ?? DEFAULT_JWT_ACCESS_EXPIRES_IN;
   const jwtAccessExpiresInSeconds = parseDurationToSeconds(jwtAccessExpiresIn);
+  const port = readPort(source, "PORT", 5001);
 
   return {
     nodeEnv,
     isProduction: nodeEnv === "production",
-    port: readPort(source, "PORT", 5001),
+    port,
     mongoUri: readRequired(source, "MONGODB_URI"),
     mongoDbName: readOptional(source, "MONGODB_DB_NAME") ?? "caresync",
     corsOrigins,
@@ -131,6 +151,15 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     jwtAccessSecret,
     jwtAccessExpiresIn,
     jwtAccessExpiresInSeconds,
+    sslcommerzStoreId: readOptional(source, "SSLCOMMERZ_STORE_ID"),
+    sslcommerzStorePassword: readOptional(source, "SSLCOMMERZ_STORE_PASSWORD"),
+    sslcommerzBaseUrl: readUrl(
+      source,
+      "SSLCOMMERZ_BASE_URL",
+      "https://sandbox.sslcommerz.com",
+    ),
+    clientUrl: readUrl(source, "CLIENT_URL", "http://localhost:3000"),
+    serverUrl: readUrl(source, "SERVER_URL", `http://localhost:${port}`),
   };
 }
 
