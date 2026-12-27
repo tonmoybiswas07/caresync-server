@@ -5,6 +5,7 @@ import { env } from "./config/env.js";
 import { initializeClinicModel } from "./modules/clinic/clinic.model.js";
 import { initializeDepartmentModel } from "./modules/department/department.model.js";
 import { initializeDoctorProfileModel } from "./modules/doctor-profile/doctor-profile.model.js";
+import { initializeSlotModel } from "./modules/slot/slot.model.js";
 import { initializeUserModel } from "./modules/user/user.model.js";
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
@@ -55,6 +56,7 @@ async function bootstrap(): Promise<void> {
   await initializeDoctorProfileModel();
   await initializeDepartmentModel();
   await initializeClinicModel();
+  await initializeSlotModel();
   console.log(`[database] Connected to MongoDB database "${env.mongoDbName}"`);
 
   const app = createApp();
