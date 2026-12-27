@@ -3,6 +3,7 @@ import { authRouter } from "../modules/auth/auth.routes.js";
 import { clinicRouter } from "../modules/clinic/clinic.routes.js";
 import { departmentRouter } from "../modules/department/department.routes.js";
 import { doctorProfileRouter } from "../modules/doctor-profile/doctor-profile.routes.js";
+import { doctorRouter } from "../modules/doctor/doctor.routes.js";
 import { healthRouter, healthV1Router } from "../modules/health/health.routes.js";
 import { userRouter } from "../modules/user/user.routes.js";
 
@@ -12,6 +13,7 @@ apiV1Router.use("/health", healthV1Router);
 apiV1Router.use("/auth", authRouter);
 apiV1Router.use("/users", userRouter);
 apiV1Router.use("/doctor-profiles", doctorProfileRouter);
+apiV1Router.use("/doctors", doctorRouter);
 apiV1Router.use("/departments", departmentRouter);
 apiV1Router.use("/clinics", clinicRouter);
 

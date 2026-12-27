@@ -198,4 +198,9 @@ export const doctorProfileIndexes: IndexDescription[] = [
     key: { isAvailable: 1, verificationStatus: 1, specialization: 1 },
     name: "isAvailable_1_verificationStatus_1_specialization_1",
   },
+  // Public doctor search default sort (ESR: equality on verificationStatus, sort by averageRating + _id).
+  {
+    key: { verificationStatus: 1, averageRating: -1, _id: 1 },
+    name: "verificationStatus_1_averageRating_-1__id_1",
+  },
 ];

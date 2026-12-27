@@ -651,7 +651,7 @@ describe("Notification validation", () => {
 });
 
 describe("Index definitions across all 10 collections", () => {
-  it("defines all 40 expected explicit indexes with required unique, partial, and geospatial flags", () => {
+  it("defines all 41 expected explicit indexes with required unique, partial, and geospatial flags", () => {
     const allIndexes = [
       userIndexes,
       doctorProfileIndexes,
@@ -666,7 +666,7 @@ describe("Index definitions across all 10 collections", () => {
     ];
     assert.equal(
       allIndexes.reduce((sum, list) => sum + list.length, 0),
-      40,
+      41,
     );
 
     assert.equal(userIndexes.find((i) => i.name === "email_1")?.unique, true);

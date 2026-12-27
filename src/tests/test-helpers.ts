@@ -26,6 +26,7 @@ interface FakeCollection {
     filter: Record<string, unknown>,
     options?: { projection?: Projection },
   ): FakeCursor;
+  aggregate(pipeline: Document[]): { toArray(): Promise<Document[]> };
   countDocuments(filter: Record<string, unknown>): Promise<number>;
   insertOne(document: SeedDocument): Promise<{ acknowledged: true; insertedId: ObjectId }>;
   findOneAndUpdate(
@@ -85,26 +86,42 @@ function valuesEqual(stored: unknown, expected: unknown): boolean {
   return stored === expected;
 }
 
-function matchesFilter(document: SeedDocument, filter: Record<string, unknown>): boolean {
+function getByPath(doc: Record<string, unknown>, path: string): unknown {
+  const parts = path.split(".");
+  let current: unknown = doc;
+  for (const part of parts) {
+    if (current === null || typeof current !== "object" || !(part in current)) {
+      return undefined;
+    }
+    current = (current as Record<string, unknown>)[part];
+  }
+  return current;
+}
+
+function matchesFilter(document: Record<string, unknown>, filter: Record<string, unknown>): boolean {
   return Object.entries(filter).every(([key, condition]) => {
     if (key === "$or" && Array.isArray(condition)) {
       return condition.some((subFilter) =>
         matchesFilter(document, subFilter as Record<string, unknown>),
       );
     }
-    const stored = document[key];
+    const stored = key.includes(".") ? getByPath(document, key) : document[key];
     if (condition instanceof RegExp) {
       return typeof stored === "string" && condition.test(stored);
     }
-    if (condition !== null && typeof condition === "object") {
-      if ("$in" in condition) {
-        const candidates = (condition as { $in?: unknown[] }).$in;
-        if (Array.isArray(candidates)) {
-          return candidates.some((candidate) => valuesEqual(stored, candidate));
-        }
+    if (condition !== null && typeof condition === "object" && !(condition instanceof ObjectId) && !(condition instanceof Date)) {
+      const ops = condition as Record<string, unknown>;
+      if ("$in" in ops && Array.isArray(ops.$in)) {
+        return ops.$in.some((candidate) => valuesEqual(stored, candidate));
       }
-      if ("$ne" in condition) {
-        return !valuesEqual(stored, (condition as { $ne?: unknown }).$ne);
+      if ("$ne" in ops) {
+        return !valuesEqual(stored, ops.$ne);
+      }
+      if ("$gte" in ops || "$lte" in ops) {
+        if (typeof stored !== "number") return false;
+        if ("$gte" in ops && typeof ops.$gte === "number" && stored < ops.$gte) return false;
+        if ("$lte" in ops && typeof ops.$lte === "number" && stored > ops.$lte) return false;
+        return true;
       }
     }
     if (Array.isArray(stored)) {
@@ -112,6 +129,98 @@ function matchesFilter(document: SeedDocument, filter: Record<string, unknown>):
     }
     return valuesEqual(stored, condition);
   });
+}
+
+function sortRecords(
+  records: Record<string, unknown>[],
+  spec: Record<string, 1 | -1>,
+): Record<string, unknown>[] {
+  const entries = Object.entries(spec);
+  return [...records].sort((a, b) => {
+    for (const [field, direction] of entries) {
+      const rawA = field.includes(".") ? getByPath(a, field) : a[field];
+      const rawB = field.includes(".") ? getByPath(b, field) : b[field];
+      const av = rawA instanceof Date ? rawA.getTime() : rawA instanceof ObjectId ? rawA.toHexString() : rawA;
+      const bv = rawB instanceof Date ? rawB.getTime() : rawB instanceof ObjectId ? rawB.toHexString() : rawB;
+      if (av === bv) {
+        continue;
+      }
+      if (typeof av === "number" && typeof bv === "number") {
+        return (av - bv) * direction;
+      }
+      return String(av).localeCompare(String(bv)) * direction;
+    }
+    return 0;
+  });
+}
+
+function runPipeline(
+  initialDocs: Record<string, unknown>[],
+  pipeline: Document[],
+  collections: Map<string, SeedDocument[]>,
+): Record<string, unknown>[] {
+  let rows = initialDocs.map((d) => ({ ...d }));
+
+  for (const stage of pipeline) {
+    if ("$match" in stage) {
+      rows = rows.filter((row) => matchesFilter(row, stage.$match as Record<string, unknown>));
+    } else if ("$lookup" in stage) {
+      const spec = stage.$lookup as {
+        from: string;
+        localField: string;
+        foreignField: string;
+        pipeline?: Document[];
+        as: string;
+      };
+      const targetDocs = getCollectionDocs(collections, spec.from);
+      rows = rows.map((row) => {
+        const localVal = row[spec.localField];
+        const matched = targetDocs.filter((target) => {
+          const targetVal = target[spec.foreignField];
+          if (Array.isArray(localVal)) {
+            return localVal.some((item) => valuesEqual(targetVal, item));
+          }
+          return valuesEqual(targetVal, localVal);
+        });
+        const joined = spec.pipeline
+          ? runPipeline(matched, spec.pipeline, collections)
+          : matched.map((m) => ({ ...m }));
+        return { ...row, [spec.as]: joined };
+      });
+    } else if ("$unwind" in stage) {
+      const field = String(stage.$unwind).replace(/^\$/, "");
+      const unwound: Record<string, unknown>[] = [];
+      for (const row of rows) {
+        const arr = row[field];
+        if (Array.isArray(arr)) {
+          for (const item of arr) {
+            unwound.push({ ...row, [field]: item });
+          }
+        }
+      }
+      rows = unwound;
+    } else if ("$sort" in stage) {
+      rows = sortRecords(rows, stage.$sort as Record<string, 1 | -1>);
+    } else if ("$skip" in stage) {
+      rows = rows.slice(stage.$skip as number);
+    } else if ("$limit" in stage) {
+      rows = rows.slice(0, stage.$limit as number);
+    } else if ("$count" in stage) {
+      const countField = String(stage.$count);
+      rows = rows.length === 0 ? [] : [{ [countField]: rows.length }];
+    } else if ("$project" in stage) {
+      const proj = stage.$project as Projection;
+      rows = rows.map((row) => projectDocument(row as SeedDocument, proj));
+    } else if ("$facet" in stage) {
+      const facets = stage.$facet as Record<string, Document[]>;
+      const facetResult: Record<string, unknown> = {};
+      for (const [key, subPipeline] of Object.entries(facets)) {
+        facetResult[key] = runPipeline(rows, subPipeline, collections);
+      }
+      rows = [facetResult];
+    }
+  }
+  return rows;
 }
 
 function projectDocument(document: SeedDocument, projection?: Projection): SeedDocument {
@@ -201,6 +310,13 @@ export function createFakeDatabase(
             },
           };
           return cursor;
+        },
+        aggregate(pipeline) {
+          return {
+            async toArray() {
+              return runPipeline(docs, pipeline, collections);
+            },
+          };
         },
         async countDocuments(filter) {
           return docs.filter((document) => matchesFilter(document, filter)).length;
