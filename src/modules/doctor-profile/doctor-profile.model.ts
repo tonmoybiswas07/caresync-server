@@ -1,5 +1,7 @@
-import { ObjectId, type Collection, type Db } from "mongodb";
+import { isDeepStrictEqual } from "node:util";
+import { ObjectId, type Collection, type Db, type Document } from "mongodb";
 import { getDatabase } from "../../config/database.js";
+import { getClinicCollection } from "../clinic/clinic.model.js";
 import {
   DOCTOR_DEFAULT_AVERAGE_RATING,
   DOCTOR_DEFAULT_IS_AVAILABLE,
@@ -30,6 +32,33 @@ export type {
 
 const NAMESPACE_EXISTS_ERROR_CODE = 48;
 
+export const DOCTOR_CLINIC_ERROR_CODES = [
+  "INVALID_DOCTOR_PROFILE_ID",
+  "INVALID_CLINIC_IDS",
+  "INVALID_CLINIC_ID",
+  "DUPLICATE_CLINIC_ID",
+  "CLINIC_NOT_FOUND",
+  "CLINIC_INACTIVE",
+] as const;
+export type DoctorClinicErrorCode = (typeof DOCTOR_CLINIC_ERROR_CODES)[number];
+
+/** Error thrown when a doctor profile is linked to invalid or inactive clinics. */
+export class DoctorClinicError extends Error {
+  readonly code: DoctorClinicErrorCode;
+  readonly clinicIds: ObjectId[];
+
+  constructor(
+    code: DoctorClinicErrorCode,
+    message: string,
+    clinicIds: readonly ObjectId[] = [],
+  ) {
+    super(message);
+    this.name = "DoctorClinicError";
+    this.code = code;
+    this.clinicIds = [...clinicIds];
+  }
+}
+
 function resolveDatabase(database?: Db): Db {
   const db = database ?? getDatabase();
   if (!db) {
@@ -50,26 +79,147 @@ function hasMongoErrorCode(error: unknown, code: number): boolean {
   );
 }
 
-async function ensureDoctorProfileCollection(database: Db): Promise<void> {
-  const collectionExists = await database
-    .listCollections({ name: DOCTOR_PROFILE_COLLECTION_NAME }, { nameOnly: true })
-    .hasNext();
+function formatClinicIds(clinicIds: readonly ObjectId[]): string {
+  return clinicIds.map((clinicId) => clinicId.toHexString()).join(", ");
+}
 
-  if (collectionExists) {
+/**
+ * Validates clinic references without querying the clinics collection when
+ * the list is empty or already fails a local check. Non-empty lists are
+ * resolved in one $in query, which verifies existence and active status.
+ */
+async function validateClinicIds(
+  clinicIds: readonly ObjectId[],
+  database: Db,
+): Promise<ObjectId[]> {
+  if (!Array.isArray(clinicIds)) {
+    throw new DoctorClinicError(
+      "INVALID_CLINIC_IDS",
+      "clinicIds must be an array of MongoDB ObjectIds.",
+    );
+  }
+
+  const invalidIndexes: number[] = [];
+  const seenIds = new Set<string>();
+  const duplicateIds: ObjectId[] = [];
+  const seenDuplicateIds = new Set<string>();
+
+  for (const [index, clinicId] of clinicIds.entries()) {
+    if (!(clinicId instanceof ObjectId)) {
+      invalidIndexes.push(index);
+      continue;
+    }
+
+    const hex = clinicId.toHexString();
+    if (seenIds.has(hex)) {
+      if (!seenDuplicateIds.has(hex)) {
+        seenDuplicateIds.add(hex);
+        duplicateIds.push(clinicId);
+      }
+      continue;
+    }
+    seenIds.add(hex);
+  }
+
+  if (invalidIndexes.length > 0) {
+    throw new DoctorClinicError(
+      "INVALID_CLINIC_ID",
+      `clinicIds must contain only MongoDB ObjectId instances; invalid at index ${invalidIndexes.join(", ")}.`,
+    );
+  }
+
+  if (duplicateIds.length > 0) {
+    throw new DoctorClinicError(
+      "DUPLICATE_CLINIC_ID",
+      `Duplicate clinic references are not allowed: ${formatClinicIds(duplicateIds)}.`,
+      duplicateIds,
+    );
+  }
+
+  if (clinicIds.length === 0) {
+    return [];
+  }
+
+  const clinics = await getClinicCollection(database)
+    .find(
+      { _id: { $in: [...clinicIds] } },
+      { projection: { _id: 1, isActive: 1 } },
+    )
+    .toArray();
+
+  const foundIds = new Set<string>();
+  const activeIds = new Set<string>();
+  for (const clinic of clinics) {
+    const hex = clinic._id.toHexString();
+    foundIds.add(hex);
+    if (clinic.isActive) {
+      activeIds.add(hex);
+    }
+  }
+
+  const notFoundIds = clinicIds.filter((clinicId) => !foundIds.has(clinicId.toHexString()));
+  if (notFoundIds.length > 0) {
+    throw new DoctorClinicError(
+      "CLINIC_NOT_FOUND",
+      `Clinic reference(s) not found: ${formatClinicIds(notFoundIds)}.`,
+      notFoundIds,
+    );
+  }
+
+  const inactiveIds = clinicIds.filter((clinicId) => !activeIds.has(clinicId.toHexString()));
+  if (inactiveIds.length > 0) {
+    throw new DoctorClinicError(
+      "CLINIC_INACTIVE",
+      `Only active clinics can be assigned to a doctor profile; inactive clinic(s): ${formatClinicIds(inactiveIds)}.`,
+      inactiveIds,
+    );
+  }
+
+  return [...clinicIds];
+}
+
+async function ensureDoctorProfileCollection(database: Db): Promise<void> {
+  const existing = await database
+    .listCollections({ name: DOCTOR_PROFILE_COLLECTION_NAME }, { nameOnly: false })
+    .next();
+
+  if (!existing) {
+    try {
+      await database.createCollection<DoctorProfileDocument>(DOCTOR_PROFILE_COLLECTION_NAME, {
+        validator: doctorProfileCollectionValidator,
+        validationLevel: "strict",
+        validationAction: "error",
+      });
+    } catch (error) {
+      // Another process may have created the collection between the check and createCollection().
+      if (!hasMongoErrorCode(error, NAMESPACE_EXISTS_ERROR_CODE)) {
+        throw error;
+      }
+    }
     return;
   }
 
-  try {
-    await database.createCollection<DoctorProfileDocument>(DOCTOR_PROFILE_COLLECTION_NAME, {
+  const options = existing.options as
+    | {
+        validator?: Document;
+        validationLevel?: string;
+        validationAction?: string;
+      }
+    | undefined;
+
+  const hasCurrentValidator =
+    isDeepStrictEqual(options?.validator, doctorProfileCollectionValidator) &&
+    options?.validationLevel === "strict" &&
+    options?.validationAction === "error";
+
+  if (!hasCurrentValidator) {
+    // Keep existing collections in sync with the model's current JSON Schema.
+    await database.command({
+      collMod: DOCTOR_PROFILE_COLLECTION_NAME,
       validator: doctorProfileCollectionValidator,
       validationLevel: "strict",
       validationAction: "error",
     });
-  } catch (error) {
-    // Another process may have created the collection between the check and createCollection().
-    if (!hasMongoErrorCode(error, NAMESPACE_EXISTS_ERROR_CODE)) {
-      throw error;
-    }
   }
 }
 
@@ -94,12 +244,15 @@ export async function initializeDoctorProfileModel(
 
 /**
  * Inserts a new doctor profile with trimmed text fields, defaults and timestamps.
+ * clinicIds must reference existing active clinics and contain no duplicates.
  * The unique userId_1 index rejects a second profile for the same user (MongoDB error code 11000).
  */
 export async function createDoctorProfile(
   input: CreateDoctorProfileInput,
   database?: Db,
 ): Promise<DoctorProfileDocument> {
+  const db = resolveDatabase(database);
+  const clinicIds = await validateClinicIds(input.clinicIds ?? [], db);
   const now = new Date();
 
   const profile: DoctorProfileDocument = {
@@ -112,7 +265,7 @@ export async function createDoctorProfile(
     consultationFee: input.consultationFee,
     bio: input.bio.trim(),
     languages: input.languages.map((language) => language.trim()),
-    clinicIds: input.clinicIds ? [...input.clinicIds] : [],
+    clinicIds,
     licenseNumber: input.licenseNumber.trim(),
     licenseDocuments: input.licenseDocuments.map((document) => document.trim()),
     verificationStatus: input.verificationStatus ?? DOCTOR_DEFAULT_VERIFICATION_STATUS,
@@ -123,6 +276,37 @@ export async function createDoctorProfile(
     updatedAt: now,
   };
 
-  await getDoctorProfileCollection(database).insertOne(profile);
+  await getDoctorProfileCollection(db).insertOne(profile);
   return profile;
+}
+
+/**
+ * Replaces the clinics assigned to a doctor profile in a single atomic update.
+ * All clinicIds must reference existing active clinics without duplicates.
+ * Returns the updated profile, or null when the doctor profile does not exist.
+ */
+export async function updateDoctorProfileClinicIds(
+  doctorProfileId: ObjectId,
+  clinicIds: readonly ObjectId[],
+  database?: Db,
+): Promise<DoctorProfileDocument | null> {
+  const db = resolveDatabase(database);
+  if (!(doctorProfileId instanceof ObjectId)) {
+    throw new DoctorClinicError(
+      "INVALID_DOCTOR_PROFILE_ID",
+      "doctorProfileId must be a valid MongoDB ObjectId.",
+    );
+  }
+
+  const validatedClinicIds = await validateClinicIds(clinicIds, db);
+  return getDoctorProfileCollection(db).findOneAndUpdate(
+    { _id: doctorProfileId },
+    {
+      $set: {
+        clinicIds: validatedClinicIds,
+        updatedAt: new Date(),
+      },
+    },
+    { returnDocument: "after" },
+  );
 }

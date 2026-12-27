@@ -124,8 +124,10 @@ export const doctorProfileCollectionValidator: Document = {
       clinicIds: {
         bsonType: "array",
         maxItems: 50,
+        uniqueItems: true,
         items: { bsonType: "objectId" },
-        description: "ObjectIds referencing clinics; may be empty until clinics are assigned.",
+        description:
+          "Unique ObjectIds referencing active clinics; may be empty until clinics are assigned.",
       },
       licenseNumber: {
         bsonType: "string",
@@ -185,5 +187,9 @@ export const doctorProfileIndexes: IndexDescription[] = [
   {
     key: { verificationStatus: 1 },
     name: "verificationStatus_1",
+  },
+  {
+    key: { clinicIds: 1 },
+    name: "clinicIds_1",
   },
 ];
