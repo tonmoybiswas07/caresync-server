@@ -8,6 +8,7 @@ import { initializeDepartmentModel } from "./modules/department/department.model
 import { initializeDoctorProfileModel } from "./modules/doctor-profile/doctor-profile.model.js";
 import { initializePaymentModel } from "./modules/payment/payment.model.js";
 import { initializePrescriptionModel } from "./modules/prescription/prescription.model.js";
+import { initializeReviewModel } from "./modules/review/review.model.js";
 import { initializeSlotModel } from "./modules/slot/slot.model.js";
 import { initializeUserModel } from "./modules/user/user.model.js";
 
@@ -63,6 +64,7 @@ async function bootstrap(): Promise<void> {
   await initializeAppointmentModel();
   await initializePaymentModel();
   await initializePrescriptionModel();
+  await initializeReviewModel();
   console.log(`[database] Connected to MongoDB database "${env.mongoDbName}"`);
 
   const app = createApp();
