@@ -199,7 +199,7 @@ export async function checkDoctorClinicAssignment(
  * the list is empty or already fails a local check. Non-empty lists are
  * resolved in one $in query, which verifies existence and active status.
  */
-async function validateClinicIds(
+export async function validateClinicIds(
   clinicIds: readonly ObjectId[],
   database: Db,
 ): Promise<ObjectId[]> {
