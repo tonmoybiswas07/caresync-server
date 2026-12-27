@@ -1,0 +1,702 @@
+openapi: 3.1.0
+info:
+  title: CareSync Backend API
+  version: 1.0.0
+  description: >
+    REST API for CareSync — Telehealth & Specialist Care Booking Platform.
+    All primary endpoints are mounted under `/api/v1`.
+    Legacy `GET /api/health` is preserved for existing monitors.
+servers:
+  - url: http://localhost:5001/api/v1
+    description: Local development server
+  - url: https://<your-render-service>.onrender.com/api/v1
+    description: Render deployment (placeholder)
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    ApiSuccessEnvelope:
+      type: object
+      required: [success, message, data, meta]
+      properties:
+        success:
+          type: boolean
+          const: true
+        message:
+          type: string
+        data: {}
+        meta:
+          nullable: true
+    ApiErrorEnvelope:
+      type: object
+      required: [success, message, errors]
+      properties:
+        success:
+          type: boolean
+          const: false
+        message:
+          type: string
+        errors:
+          type: array
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              code:
+                type: string
+              message:
+                type: string
+    PaginationMeta:
+      type: object
+      properties:
+        page:
+          type: integer
+          minimum: 1
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 50
+        total:
+          type: integer
+          minimum: 0
+        totalPages:
+          type: integer
+          minimum: 0
+  responses:
+    BadRequest:
+      description: Validation or malformed input error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiErrorEnvelope"
+    Unauthorized:
+      description: Missing, invalid, or expired Bearer JWT
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiErrorEnvelope"
+    Forbidden:
+      description: Insufficient role or resource ownership violation
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiErrorEnvelope"
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiErrorEnvelope"
+    Conflict:
+      description: Duplicate record, overlap, or invalid state transition
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiErrorEnvelope"
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: API health check
+      responses:
+        "200":
+          description: Server health status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiSuccessEnvelope"
+
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Register a new patient account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password]
+              properties:
+                name: { type: string }
+                email: { type: string, format: email }
+                password: { type: string, format: password }
+      responses:
+        "201": { description: Patient registered }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Authenticate user and issue JWT access token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string, format: password }
+      responses:
+        "200": { description: Authenticated with access token }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /auth/me:
+    get:
+      tags: [Auth]
+      security: [{ bearerAuth: [] }]
+      summary: Get current authenticated user
+      responses:
+        "200": { description: Current user profile }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /auth/logout:
+    post:
+      tags: [Auth]
+      security: [{ bearerAuth: [] }]
+      summary: Stateless logout acknowledgement
+      responses:
+        "200": { description: Logged out }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /users/me:
+    get:
+      tags: [Users]
+      security: [{ bearerAuth: [] }]
+      summary: Get own profile
+      responses:
+        "200": { description: Safe user profile }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    patch:
+      tags: [Users]
+      security: [{ bearerAuth: [] }]
+      summary: Update own allowed profile fields
+      responses:
+        "200": { description: Profile updated }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /users/me/password:
+    patch:
+      tags: [Users]
+      security: [{ bearerAuth: [] }]
+      summary: Change own password
+      responses:
+        "200": { description: Password updated }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /users/me/avatar:
+    patch:
+      tags: [Users]
+      security: [{ bearerAuth: [] }]
+      summary: Update own profileImage URL
+      responses:
+        "200": { description: Avatar updated }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /users:
+    get:
+      tags: [Users]
+      security: [{ bearerAuth: [] }]
+      summary: List users (admin only)
+      responses:
+        "200": { description: Paginated users }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /users/{id}:
+    get:
+      tags: [Users]
+      security: [{ bearerAuth: [] }]
+      summary: Get user by ID (admin only)
+      responses:
+        "200": { description: User details }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /users/{id}/status:
+    patch:
+      tags: [Users]
+      security: [{ bearerAuth: [] }]
+      summary: Update user status (admin only)
+      responses:
+        "200": { description: Status updated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /users/{id}/deactivate:
+    patch:
+      tags: [Users]
+      security: [{ bearerAuth: [] }]
+      summary: Soft-deactivate user (admin only)
+      responses:
+        "200": { description: User deactivated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /doctor-profiles/me:
+    post:
+      tags: [Doctor Profiles]
+      security: [{ bearerAuth: [] }]
+      summary: Create operator's own doctor profile (operator only)
+      responses:
+        "201": { description: Doctor profile created }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    get:
+      tags: [Doctor Profiles]
+      security: [{ bearerAuth: [] }]
+      summary: Get operator's own doctor profile (operator only)
+      responses:
+        "200": { description: Doctor profile }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [Doctor Profiles]
+      security: [{ bearerAuth: [] }]
+      summary: Update operator's own doctor profile (operator only)
+      responses:
+        "200": { description: Doctor profile updated }
+        "400": { $ref: "#/components/responses/BadRequest" }
+  /doctor-profiles/me/availability:
+    patch:
+      tags: [Doctor Profiles]
+      security: [{ bearerAuth: [] }]
+      summary: Update operator availability (operator only)
+      responses:
+        "200": { description: Availability updated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /doctor-profiles/me/submit-verification:
+    post:
+      tags: [Doctor Profiles]
+      security: [{ bearerAuth: [] }]
+      summary: Submit rejected doctor profile for verification (operator only)
+      responses:
+        "200": { description: Submitted for verification }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /doctor-profiles:
+    get:
+      tags: [Doctor Profiles]
+      security: [{ bearerAuth: [] }]
+      summary: List all doctor profiles (admin only)
+      responses:
+        "200": { description: Paginated doctor profiles }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /doctor-profiles/{id}:
+    get:
+      tags: [Doctor Profiles]
+      security: [{ bearerAuth: [] }]
+      summary: Get doctor profile by ID (admin only)
+      responses:
+        "200": { description: Doctor profile }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /doctor-profiles/{id}/verification:
+    patch:
+      tags: [Doctor Profiles]
+      security: [{ bearerAuth: [] }]
+      summary: Approve or reject doctor profile (admin only)
+      responses:
+        "200": { description: Verification status updated }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /doctor-profiles/{id}/availability:
+    patch:
+      tags: [Doctor Profiles]
+      security: [{ bearerAuth: [] }]
+      summary: Update doctor availability by ID (admin only)
+      responses:
+        "200": { description: Availability updated }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /doctors:
+    get:
+      tags: [Doctors]
+      summary: Public doctor search, filtering, sorting, and pagination
+      responses:
+        "200": { description: Paginated list of approved active doctors }
+        "400": { $ref: "#/components/responses/BadRequest" }
+  /doctors/{id}:
+    get:
+      tags: [Doctors]
+      summary: Public doctor details
+      responses:
+        "200": { description: Safe public doctor profile }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /doctors/{doctorId}/slots:
+    get:
+      tags: [Doctors]
+      summary: List publicly bookable slots for an approved active doctor
+      responses:
+        "200": { description: Paginated available slots }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /departments:
+    get:
+      tags: [Departments]
+      summary: List active departments (public)
+      responses:
+        "200": { description: Paginated departments }
+    post:
+      tags: [Departments]
+      security: [{ bearerAuth: [] }]
+      summary: Create department (admin only)
+      responses:
+        "201": { description: Department created }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /departments/{id}:
+    get:
+      tags: [Departments]
+      summary: Get department by ID (public)
+      responses:
+        "200": { description: Department details }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [Departments]
+      security: [{ bearerAuth: [] }]
+      summary: Update department (admin only)
+      responses:
+        "200": { description: Department updated }
+    delete:
+      tags: [Departments]
+      security: [{ bearerAuth: [] }]
+      summary: Soft-delete department (admin only)
+      responses:
+        "200": { description: Department deactivated }
+
+  /clinics:
+    get:
+      tags: [Clinics]
+      summary: List active clinics (public)
+      responses:
+        "200": { description: Paginated clinics }
+    post:
+      tags: [Clinics]
+      security: [{ bearerAuth: [] }]
+      summary: Create clinic (admin only)
+      responses:
+        "201": { description: Clinic created }
+  /clinics/{id}:
+    get:
+      tags: [Clinics]
+      summary: Get clinic by ID (public)
+      responses:
+        "200": { description: Clinic details }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [Clinics]
+      security: [{ bearerAuth: [] }]
+      summary: Update clinic (admin only)
+      responses:
+        "200": { description: Clinic updated }
+    delete:
+      tags: [Clinics]
+      security: [{ bearerAuth: [] }]
+      summary: Soft-delete clinic if unreferenced (admin only)
+      responses:
+        "200": { description: Clinic deactivated }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /slots:
+    post:
+      tags: [Slots]
+      security: [{ bearerAuth: [] }]
+      summary: Create availability slot(s) (operator only)
+      responses:
+        "201": { description: Slot(s) created }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /slots/me:
+    get:
+      tags: [Slots]
+      security: [{ bearerAuth: [] }]
+      summary: List authenticated operator's slots
+      responses:
+        "200": { description: Paginated slots }
+  /slots/{id}:
+    get:
+      tags: [Slots]
+      summary: Get public bookable slot details
+      responses:
+        "200": { description: Slot details }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [Slots]
+      security: [{ bearerAuth: [] }]
+      summary: Update own unbooked slot (operator only)
+      responses:
+        "200": { description: Slot updated }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      tags: [Slots]
+      security: [{ bearerAuth: [] }]
+      summary: Cancel/remove own unbooked slot (operator only)
+      responses:
+        "200": { description: Slot cancelled }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /appointments:
+    post:
+      tags: [Appointments]
+      security: [{ bearerAuth: [] }]
+      summary: Book an available slot atomically (patient only)
+      responses:
+        "201": { description: Appointment booked }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /appointments/me:
+    get:
+      tags: [Appointments]
+      security: [{ bearerAuth: [] }]
+      summary: List authenticated patient's appointments
+      responses:
+        "200": { description: Paginated appointments }
+  /appointments/doctor/me:
+    get:
+      tags: [Appointments]
+      security: [{ bearerAuth: [] }]
+      summary: List authenticated operator's appointments
+      responses:
+        "200": { description: Paginated appointments }
+  /appointments/{id}:
+    get:
+      tags: [Appointments]
+      security: [{ bearerAuth: [] }]
+      summary: Get appointment by ID (owner patient, owner doctor, or admin)
+      responses:
+        "200": { description: Appointment details }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /appointments/{id}/cancel:
+    patch:
+      tags: [Appointments]
+      security: [{ bearerAuth: [] }]
+      summary: Cancel appointment and release slot safely
+      responses:
+        "200": { description: Appointment cancelled }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /appointments/{id}/status:
+    patch:
+      tags: [Appointments]
+      security: [{ bearerAuth: [] }]
+      summary: Update appointment status (operator owner or admin)
+      responses:
+        "200": { description: Status updated }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /payments/initiate:
+    post:
+      tags: [Payments]
+      security: [{ bearerAuth: [] }]
+      summary: Initiate SSLCommerz Sandbox payment session (patient only)
+      responses:
+        "201": { description: Payment session created with checkout URL }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /payments/me:
+    get:
+      tags: [Payments]
+      security: [{ bearerAuth: [] }]
+      summary: List authenticated patient's payments
+      responses:
+        "200": { description: Paginated payments }
+  /payments/{id}:
+    get:
+      tags: [Payments]
+      security: [{ bearerAuth: [] }]
+      summary: Get payment by ID (owner patient or admin)
+      responses:
+        "200": { description: Safe payment record }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /payments/success:
+    post:
+      tags: [Payments]
+      summary: SSLCommerz success callback (server-to-server validation required)
+      responses:
+        "200": { description: Callback processed }
+  /payments/fail:
+    post:
+      tags: [Payments]
+      summary: SSLCommerz failure callback
+      responses:
+        "200": { description: Failure processed }
+  /payments/cancel:
+    post:
+      tags: [Payments]
+      summary: SSLCommerz cancel callback
+      responses:
+        "200": { description: Cancellation processed }
+  /payments/ipn:
+    post:
+      tags: [Payments]
+      summary: SSLCommerz IPN callback (idempotent server-to-server validation)
+      responses:
+        "200": { description: IPN processed }
+
+  /prescriptions:
+    post:
+      tags: [Prescriptions]
+      security: [{ bearerAuth: [] }]
+      summary: Issue prescription for eligible appointment (operator owner)
+      responses:
+        "201": { description: Prescription created }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /prescriptions/me:
+    get:
+      tags: [Prescriptions]
+      security: [{ bearerAuth: [] }]
+      summary: List patient's own prescriptions
+      responses:
+        "200": { description: Paginated prescriptions }
+  /prescriptions/doctor/me:
+    get:
+      tags: [Prescriptions]
+      security: [{ bearerAuth: [] }]
+      summary: List operator's issued prescriptions
+      responses:
+        "200": { description: Paginated prescriptions }
+  /prescriptions/{id}:
+    get:
+      tags: [Prescriptions]
+      security: [{ bearerAuth: [] }]
+      summary: Get prescription by ID (owner patient, owner doctor, or admin)
+      responses:
+        "200": { description: Prescription details }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    patch:
+      tags: [Prescriptions]
+      security: [{ bearerAuth: [] }]
+      summary: Update prescription (owner doctor)
+      responses:
+        "200": { description: Prescription updated }
+
+  /reviews:
+    post:
+      tags: [Reviews]
+      security: [{ bearerAuth: [] }]
+      summary: Submit review for completed appointment (patient only)
+      responses:
+        "201": { description: Review created and doctor rating recalculated }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /reviews/me:
+    get:
+      tags: [Reviews]
+      security: [{ bearerAuth: [] }]
+      summary: List authenticated patient's reviews
+      responses:
+        "200": { description: Paginated reviews }
+  /reviews/doctor/{doctorId}:
+    get:
+      tags: [Reviews]
+      summary: List public visible reviews for an approved active doctor
+      responses:
+        "200": { description: Paginated public reviews }
+  /reviews/{id}:
+    patch:
+      tags: [Reviews]
+      security: [{ bearerAuth: [] }]
+      summary: Update own review and recalculate doctor rating (patient only)
+      responses:
+        "200": { description: Review updated }
+    delete:
+      tags: [Reviews]
+      security: [{ bearerAuth: [] }]
+      summary: Delete review and recalculate doctor rating (owner patient or admin)
+      responses:
+        "200": { description: Review deleted }
+
+  /notifications/me:
+    get:
+      tags: [Notifications]
+      security: [{ bearerAuth: [] }]
+      summary: List authenticated user's notifications
+      responses:
+        "200": { description: Paginated notifications }
+  /notifications/unread-count:
+    get:
+      tags: [Notifications]
+      security: [{ bearerAuth: [] }]
+      summary: Get authenticated user's unread notification count
+      responses:
+        "200": { description: Unread count }
+  /notifications/read-all:
+    patch:
+      tags: [Notifications]
+      security: [{ bearerAuth: [] }]
+      summary: Mark all own notifications as read
+      responses:
+        "200": { description: Modified count }
+  /notifications/system:
+    post:
+      tags: [Notifications]
+      security: [{ bearerAuth: [] }]
+      summary: Send targeted system notification (admin only)
+      responses:
+        "201": { description: System notification sent }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /notifications/{id}:
+    get:
+      tags: [Notifications]
+      security: [{ bearerAuth: [] }]
+      summary: Get own notification by ID
+      responses:
+        "200": { description: Notification details }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    delete:
+      tags: [Notifications]
+      security: [{ bearerAuth: [] }]
+      summary: Delete own notification by ID
+      responses:
+        "200": { description: Deleted }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /notifications/{id}/read:
+    patch:
+      tags: [Notifications]
+      security: [{ bearerAuth: [] }]
+      summary: Mark own notification as read
+      responses:
+        "200": { description: Updated notification }
+  /notifications/{id}/unread:
+    patch:
+      tags: [Notifications]
+      security: [{ bearerAuth: [] }]
+      summary: Mark own notification as unread
+      responses:
+        "200": { description: Updated notification }
+
+  /admin/dashboard:
+    get:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Aggregated dashboard summary (admin only)
+      responses:
+        "200": { description: Dashboard summary }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /admin/operators:
+    get:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: List operators with DoctorProfile summaries (admin only)
+      responses:
+        "200": { description: Paginated operators }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /admin/operators/{id}:
+    get:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Get operator details with DoctorProfile (admin only)
+      responses:
+        "200": { description: Operator details }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /admin/operators/{id}/status:
+    patch:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: Update operator account status (admin only)
+      responses:
+        "200": { description: Status updated }
+        "400": { $ref: "#/components/responses/BadRequest" }
+  /admin/doctor-verifications:
+    get:
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      summary: List doctor verification queue (admin only)
+      responses:
+        "200": { description: Paginated verification requests }
+        "403": { $ref: "#/components/responses/Forbidden" }
