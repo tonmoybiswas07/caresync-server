@@ -34,6 +34,7 @@ interface FakeCollection {
     update: { $set?: Record<string, unknown> },
     options?: { returnDocument?: "before" | "after"; projection?: Projection },
   ): Promise<SeedDocument | null>;
+  deleteOne(filter: Record<string, unknown>): Promise<{ acknowledged: true; deletedCount: number }>;
 }
 
 export interface TestContext {
@@ -216,6 +217,35 @@ function runPipeline(
     } else if ("$count" in stage) {
       const countField = String(stage.$count);
       rows = rows.length === 0 ? [] : [{ [countField]: rows.length }];
+    } else if ("$group" in stage) {
+      const groupSpec = stage.$group as Record<string, unknown>;
+      if (rows.length === 0) {
+        rows = [];
+      } else {
+        const grouped: Record<string, unknown> = { _id: groupSpec._id ?? null };
+        for (const [outKey, expr] of Object.entries(groupSpec)) {
+          if (outKey === "_id") continue;
+          if (expr !== null && typeof expr === "object") {
+            const op = expr as Record<string, unknown>;
+            if ("$sum" in op) {
+              grouped[outKey] = rows.reduce(
+                (acc) => acc + (typeof op.$sum === "number" ? op.$sum : 0),
+                0,
+              );
+            } else if ("$avg" in op && typeof op.$avg === "string") {
+              const field = op.$avg.replace(/^\$/, "");
+              const nums = rows
+                .map((row) => row[field])
+                .filter((v): v is number => typeof v === "number");
+              grouped[outKey] =
+                nums.length === 0
+                  ? 0
+                  : nums.reduce((a, b) => a + b, 0) / nums.length;
+            }
+          }
+        }
+        rows = [grouped];
+      }
     } else if ("$project" in stage) {
       const proj = stage.$project as Projection;
       rows = rows.map((row) => projectDocument(row as SeedDocument, proj));
@@ -356,6 +386,14 @@ export function createFakeDatabase(
           Object.assign(found, update.$set ?? {});
           const result = options?.returnDocument === "before" ? before : { ...found };
           return projectDocument(result, options?.projection);
+        },
+        async deleteOne(filter) {
+          const index = docs.findIndex((document) => matchesFilter(document, filter));
+          if (index === -1) {
+            return { acknowledged: true, deletedCount: 0 };
+          }
+          docs.splice(index, 1);
+          return { acknowledged: true, deletedCount: 1 };
         },
       };
     },

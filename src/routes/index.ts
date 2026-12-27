@@ -7,6 +7,8 @@ import { doctorProfileRouter } from "../modules/doctor-profile/doctor-profile.ro
 import { doctorRouter } from "../modules/doctor/doctor.routes.js";
 import { healthRouter, healthV1Router } from "../modules/health/health.routes.js";
 import { paymentRouter } from "../modules/payment/payment.routes.js";
+import { prescriptionRouter } from "../modules/prescription/prescription.routes.js";
+import { reviewRouter } from "../modules/review/review.routes.js";
 import { slotRouter } from "../modules/slot/slot.routes.js";
 import { userRouter } from "../modules/user/user.routes.js";
 
@@ -20,6 +22,8 @@ apiV1Router.use("/doctors", doctorRouter);
 apiV1Router.use("/slots", slotRouter);
 apiV1Router.use("/appointments", appointmentRouter);
 apiV1Router.use("/payments", paymentRouter);
+apiV1Router.use("/prescriptions", prescriptionRouter);
+apiV1Router.use("/reviews", reviewRouter);
 apiV1Router.use("/departments", departmentRouter);
 apiV1Router.use("/clinics", clinicRouter);
 
