@@ -49,6 +49,7 @@ function registerShutdownHandlers(server: Server): void {
           process.exit(1);
         });
     });
+    server.closeIdleConnections();
   };
 
   process.on("SIGINT", shutdown);

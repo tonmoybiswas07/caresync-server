@@ -1,6 +1,6 @@
 import type { NextFunction, Request, Response } from "express";
-import { AppError } from "../errors/app-error.js";
+import { ApiError } from "../utils/api-error.js";
 
 export function notFoundHandler(request: Request, _response: Response, next: NextFunction): void {
-  next(new AppError(404, `Route not found: ${request.method} ${request.originalUrl}`));
+  next(ApiError.notFound(`Route not found: ${request.method} ${request.originalUrl}`));
 }

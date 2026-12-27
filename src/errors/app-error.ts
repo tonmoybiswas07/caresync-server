@@ -1,9 +1,11 @@
-export class AppError extends Error {
-  readonly statusCode: number;
+import { ApiError, type ApiErrorOptions } from "../utils/api-error.js";
 
-  constructor(statusCode: number, message: string, options?: ErrorOptions) {
-    super(message, options);
+/**
+ * Backward-compatible alias extending ApiError for existing imports.
+ */
+export class AppError extends ApiError {
+  constructor(statusCode: number, message: string, options?: ApiErrorOptions) {
+    super(statusCode, message, options);
     this.name = "AppError";
-    this.statusCode = statusCode;
   }
 }
