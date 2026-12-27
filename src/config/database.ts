@@ -37,6 +37,10 @@ export function getDatabase(): Db | null {
   return database;
 }
 
+export function getMongoClient(): MongoClient | null {
+  return client;
+}
+
 export async function isDatabaseConnected(): Promise<boolean> {
   if (!database) {
     return false;

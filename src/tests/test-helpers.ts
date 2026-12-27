@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ObjectId, type Db, type Document } from "mongodb";
+import { ObjectId, type Db, type Document, type MongoClient } from "mongodb";
 
 export type SeedDocument = Record<string, unknown> & { _id: ObjectId };
 type Projection = Record<string, 0 | 1>;
@@ -361,6 +361,66 @@ export function createFakeDatabase(
     },
   };
   return fakeDb as unknown as Db;
+}
+
+function cloneCollections(
+  collections: Map<string, SeedDocument[]>,
+): Map<string, SeedDocument[]> {
+  const snapshot = new Map<string, SeedDocument[]>();
+  for (const [name, docs] of collections.entries()) {
+    snapshot.set(
+      name,
+      docs.map((doc) => ({ ...doc })),
+    );
+  }
+  return snapshot;
+}
+
+/**
+ * Creates an isolated fake Db + MongoClient pair supporting `startSession()`,
+ * `session.withTransaction()`, serialized write locks, and automatic snapshot
+ * rollback when a transaction aborts/throws.
+ */
+export function createFakeTransactionalClient(
+  collections: Map<string, SeedDocument[]>,
+  uniqueSpecs: readonly UniqueKeySpec[] = [],
+): { db: Db; client: MongoClient } {
+  const db = createFakeDatabase(collections, uniqueSpecs);
+  let txTail: Promise<void> = Promise.resolve();
+
+  const fakeClient = {
+    startSession() {
+      return {
+        async withTransaction(work: () => Promise<void>) {
+          const prev = txTail;
+          let release!: () => void;
+          txTail = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+
+          await prev;
+          const snapshot = cloneCollections(collections);
+          try {
+            await work();
+          } catch (error) {
+            // Roll back all collection mutations on abort.
+            collections.clear();
+            for (const [name, docs] of snapshot.entries()) {
+              collections.set(name, docs);
+            }
+            throw error;
+          } finally {
+            release();
+          }
+        },
+        async endSession() {
+          return undefined;
+        },
+      };
+    },
+  };
+
+  return { db, client: fakeClient as unknown as MongoClient };
 }
 
 export function createTestFixture(uniqueSpecs: readonly UniqueKeySpec[] = []): TestContext {
