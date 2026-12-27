@@ -158,7 +158,7 @@ Timestamps: required application-managed. `reasonForVisit` and `symptoms` are se
 | `patientId` | `ObjectId` | Yes | References `users._id` |
 | `transactionId` | `string` | Yes | 1–128 characters; unique; helper trims |
 | `gateway` | `string` enum | Yes | `sslcommerz` or `stripe` |
-| `gatewayTransactionId` | `string \| null` | No | 1–128 characters or null; helper trims; empty becomes `null` |
+| `gatewayTransactionId` | `string \| null` | No | 1–128 characters or null; helper trims and rejects empty/whitespace with `INVALID_GATEWAY_TRANSACTION_ID`; omit or pass `null` when unset |
 | `amount` | `number` | Yes | Strictly greater than 0; helper also requires finite |
 | `currency` | `string` | Yes | `^[A-Z]{3}$`; helper default `BDT`, trims and uppercases |
 | `status` | `string` enum | Yes | `pending`, `paid`, `failed`, or `refunded`; helper default `pending` |
@@ -231,7 +231,11 @@ Timestamps: required application-managed.
 
 ## 3. Database Indexes Audit
 
-Default `_id_` indexes exist on every collection and are not repeated below. No existing index was found to be redundant enough to remove, and no index was renamed or redefined. Four new indexes were added across three collections.
+Default `_id_` indexes exist on every collection and are not repeated below. The source currently defines **40 explicit indexes** across all 10 collections.
+
+The initial index audit added four indexes across three collections: `users.role_1_status_1`, `users.status_1`, `doctorProfiles.isAvailable_1_verificationStatus_1_specialization_1`, and `appointments.paymentStatus_1_appointmentDate_1`.
+
+Part 2 reviewed all 39 existing definitions against documented and expected query patterns. It added one clinic/consultation-mode slot index, redefined the doctor/status slot index for equality-first date ordering, and replaced the standalone patient-review index with a patient/date compound index. No unique or partial-unique constraint was removed or weakened. Existing databases require a manual drop for the two legacy index names after the replacement indexes are built; `createIndexes()` does not drop old indexes.
 
 ### 3.1 Index Inventory
 
@@ -253,8 +257,9 @@ Default `_id_` indexes exist on every collection and are not repeated below. No 
 | `clinics` | `city_1` | `{ city: 1 }` | — | City lookup |
 | `clinics` | `isActive_1` | `{ isActive: 1 }` | — | Active clinic filtering |
 | `slots` | `doctorId_1_date_1_startTime_1_endTime_1` | `{ doctorId: 1, date: 1, startTime: 1, endTime: 1 }` | Unique | Prevent duplicate slot definition for a doctor; also serves doctor/date prefixes |
-| `slots` | `doctorId_1_date_1_status_1` | `{ doctorId: 1, date: 1, status: 1 }` | — | Doctor schedule filtered by date/status |
-| `slots` | `clinicId_1_date_1_status_1` | `{ clinicId: 1, date: 1, status: 1 }` | — | Clinic schedule filtered by date/status |
+| `slots` | `doctorId_1_status_1_date_1_startTime_1` | `{ doctorId: 1, status: 1, date: 1, startTime: 1 }` | — | **Part 2 redefined.** Doctor slots filtered by status and date range, ordered by date/start time |
+| `slots` | `clinicId_1_date_1_status_1` | `{ clinicId: 1, date: 1, status: 1 }` | — | Clinic schedule filtered by date/status when consultation mode is not specified |
+| `slots` | `clinicId_1_consultationMode_1_status_1_date_1_startTime_1` | `{ clinicId: 1, consultationMode: 1, status: 1, date: 1, startTime: 1 }` | — | **Part 2 added.** Clinic slots filtered by consultation mode/status and date range, ordered by date/start time |
 | `slots` | `date_1_status_1` | `{ date: 1, status: 1 }` | — | Date/status availability queries across doctors |
 | `appointments` | `patientId_1_appointmentDate_-1` | `{ patientId: 1, appointmentDate: -1 }` | — | Patient appointment history, newest first |
 | `appointments` | `doctorId_1_appointmentDate_-1` | `{ doctorId: 1, appointmentDate: -1 }` | — | Doctor appointment schedule/history, newest first |
@@ -272,28 +277,34 @@ Default `_id_` indexes exist on every collection and are not repeated below. No 
 | `prescriptions` | `doctorId_1_createdAt_-1` | `{ doctorId: 1, createdAt: -1 }` | — | Doctor prescription history, newest first |
 | `reviews` | `appointmentId_1` | `{ appointmentId: 1 }` | Unique | One review per appointment; duplicate prevention |
 | `reviews` | `doctorId_1_rating_-1` | `{ doctorId: 1, rating: -1 }` | — | Doctor reviews filtered/ordered by rating |
-| `reviews` | `patientId_1` | `{ patientId: 1 }` | — | Reviews written by a patient |
+| `reviews` | `patientId_1_createdAt_-1` | `{ patientId: 1, createdAt: -1 }` | — | **Part 2 replaced.** Patient review history, newest first; also serves patient-only lookup |
 | `notifications` | `recipientId_1_createdAt_-1` | `{ recipientId: 1, createdAt: -1 }` | — | Recipient notification inbox, newest first |
 | `notifications` | `recipientId_1_isRead_1_createdAt_-1` | `{ recipientId: 1, isRead: 1, createdAt: -1 }` | — | Read/unread recipient queries, newest first |
 | `notifications` | `senderId_1` | `{ senderId: 1 }` | — | Notifications associated with a sender/actor |
 
 ### 3.2 Index Changes and Rationale
 
-| Collection | Change | Why it is necessary | Redundancy check |
+| Collection | Change | Why it is necessary | Redundancy / safety check |
 | --- | --- | --- | --- |
-| `users` | Added `role_1_status_1` | Previously only `email` was indexed; role/status user administration would scan. Compound equality fields support role + status and role-only queries. | Not covered by `email_1`; does not serve status-only queries. |
-| `users` | Added `status_1` | Account status-only queries (for example suspended users) cannot efficiently use a compound index whose leading field is `role`. | Retained despite low cardinality because it serves a distinct filter pattern; small addition compared with scanning all users. |
-| `doctorProfiles` | Added `isAvailable_1_verificationStatus_1_specialization_1` | Availability + verification is the main doctor discovery filter, and specialization narrows it. Existing indexes are single-field and cannot combine these predicates efficiently. | Kept existing `specialization_1` and `verificationStatus_1` for standalone queries not involving availability. |
-| `appointments` | Added `paymentStatus_1_appointmentDate_1` | Payment-status work queues need equality on `paymentStatus` and date ordering; no existing index includes `paymentStatus`. | Not covered by `status_1_appointmentDate_1`, which indexes a different field and cannot serve payment-status predicates. |
+| `users` | **Initial audit — added** `role_1_status_1` | Previously only `email` was indexed; role/status user administration would scan. Compound equality fields support role + status and role-only queries. | Not covered by `email_1`; does not serve status-only queries. |
+| `users` | **Initial audit — added** `status_1` | Account status-only queries (for example suspended users) cannot efficiently use a compound index whose leading field is `role`. | Retained despite low cardinality because it serves a distinct filter pattern; small addition compared with scanning all users. |
+| `doctorProfiles` | **Initial audit — added** `isAvailable_1_verificationStatus_1_specialization_1` | Availability + verification is the main doctor discovery filter, and specialization narrows it. Existing indexes are single-field and cannot combine these predicates efficiently. | Kept existing `specialization_1` and `verificationStatus_1` for standalone queries not involving availability. |
+| `appointments` | **Initial audit — added** `paymentStatus_1_appointmentDate_1` | Payment-status work queues need equality on `paymentStatus` and date ordering; no existing index includes `paymentStatus`. | Not covered by `status_1_appointmentDate_1`, which indexes a different field and cannot serve payment-status predicates. |
+| `slots` | **Part 2 — redefined** `doctorId_1_status_1_date_1_startTime_1` (replaces `doctorId_1_date_1_status_1`) | Doctor slot lookups filter `doctorId` plus `status`, then date/start time. Moving equality fields before the date follows ESR, and trailing `startTime` supports same-day ordering. | The unique slot index remains unchanged and already serves `doctorId + date` queries without status. The old non-unique key is redundant once the replacement is built. Uniqueness is not affected. |
+| `slots` | **Part 2 — added** `clinicId_1_consultationMode_1_status_1_date_1_startTime_1` | Clinics filter slots by `clinicId`, `consultationMode`, and `status` over a date range, ordered by date/start time. Existing `{ clinicId, date, status }` cannot use date bounds when `consultationMode` is unconstrained. | Retained `clinicId_1_date_1_status_1` for clinic schedules without a mode filter; the new index is not a prefix duplicate because `consultationMode` precedes `date` and `status`. Non-unique. |
+| `reviews` | **Part 2 — replaced** `patientId_1` with `patientId_1_createdAt_-1` | Patient review history needs patient equality plus a newest-first sort. | The new index still serves patient-only equality through its prefix, so the old single-field index is strictly redundant once the new index is built. Unique `appointmentId_1` is unchanged. |
 
-No indexes were removed or modified. Index definitions were verified against the running MongoDB server using a disposable database.
+Part 2 removed no unique, partial-unique, multikey, or geospatial index definitions. The two replaced source definitions must be dropped on existing databases only after the replacement indexes are built and verified. No migration or index drop was executed as part of this change.
 
 ### 3.3 Index Design Notes
 
-- Equality predicates lead compounds (`role`, `isAvailable`, `paymentStatus`, `recipientId`); date fields follow for range/sort usage.
-- Partial unique indexes encode state-scoped uniqueness: only active appointment statuses reserve a slot, and the gateway lookup index only contains payments with a string `gatewayTransactionId`.
+- Equality predicates lead compounds (`role`, `isAvailable`, `paymentStatus`, `recipientId`, `doctorId + status`, `clinicId + consultationMode + status`); date fields follow for range/sort usage.
+- **Slot scheduling safety:** The unique `doctorId_1_date_1_startTime_1_endTime_1` definition is unchanged and permits multiple slots on different dates/times while blocking exact duplicate slot definitions for the same doctor. User-facing clinic/status/mode indexes added or redefined in Part 2 are non-unique query aids. Different clinics and consultation modes use distinct slot documents; the unique definition still prevents the same doctor from holding identical date/start/end times at multiple clinics. Overlapping but non-identical ranges, appointment/slot detail matching, `slots.status` synchronization, and atomic booking remain service-layer responsibilities. Indexes alone do not prevent all double-booking races.
+- **Partial unique indexes:** `appointments.slotId_1_active_unique` continues to allow at most one `pending`, `confirmed`, or `in_progress` appointment per slot; terminal/cancelled records release the index key. Payment gateway lookup remains partial on string `gatewayTransactionId`.
 - Notification query patterns require both `recipientId_1_createdAt_-1` (all notifications, newest first) and `recipientId_1_isRead_1_createdAt_-1` (filtered by read state). The read-state field between them means neither replaces the other.
-- Additional indexes increase write and storage cost. No speculative indexes were added for unobserved filters such as clinic city + active status; existing single-field indexes cover those standalone filters. Revisit only with measured query patterns.
+- **Deferred / speculative indexes:** No doctor-listing sort index was added because no concrete default sort field or order is implemented/documented yet; `averageRating`, `experienceYears`, and `consultationFee` sorts need an API contract and `explain()` measurements first. No `clinic city + isActive` compound was added because the existing single-field indexes cover the stated standalone predicates. Add indexes only when a measured query requires them.
+- **Legacy index migration:** Existing databases initialized from the previous source may still contain `slots.doctorId_1_date_1_status_1` and `reviews.patientId_1`. `createIndexes()` is additive and will leave them in place. After deploying the updated definitions and verifying the replacement indexes, a planned manual migration should drop those two legacy indexes. No drop or migration was executed here.
+- Additional indexes and longer compound keys increase write and storage cost. No benchmark was run, so no measured latency improvement is claimed; query plans should be verified with `explain()` after APIs exist.
 
 ## 4. Unique Constraints
 
@@ -658,7 +669,7 @@ MongoDB document validation and unique indexes protect individual documents and 
 - Cross-field business state (appointment lifecycle, payment lifecycle, slot status, aggregate ratings, notification read updates) is not enforced by validators.
 - Helper-only protections (sanitization, sensitive-content guard, normalization, defaults) do not apply to direct collection writes.
 - Case-insensitive email uniqueness and `open < close` opening-hours ordering are not enforced.
-- Existing collection validator upgrades and index removals require manual migration work.
+- Existing collection validator upgrades and index removals require manual migration work; legacy indexes `slots.doctorId_1_date_1_status_1` and `reviews.patientId_1` should be dropped only after their replacement indexes are built and verified.
 - No test script/framework exists in `server/package.json` or the root `package.json`; verification is performed with type checking, lint, build, and disposable-database model/index checks.
 
 ### 9.3 Requires Future Service-Layer Implementation

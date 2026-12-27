@@ -122,12 +122,28 @@ export const slotIndexes: IndexDescription[] = [
     unique: true,
   },
   {
-    key: { doctorId: 1, date: 1, status: 1 },
-    name: "doctorId_1_date_1_status_1",
+    // Doctor availability filtered by status. Equality fields precede the date
+    // range/sort; startTime orders same-day slots without a blocking sort.
+    key: { doctorId: 1, status: 1, date: 1, startTime: 1 },
+    name: "doctorId_1_status_1_date_1_startTime_1",
   },
   {
+    // Clinic schedule queries that do not specify a consultation mode.
     key: { clinicId: 1, date: 1, status: 1 },
     name: "clinicId_1_date_1_status_1",
+  },
+  {
+    // Clinic availability narrowed by consultation mode and status.
+    // Equality fields precede the date range/sort; startTime orders
+    // same-day slots without a blocking sort.
+    key: {
+      clinicId: 1,
+      consultationMode: 1,
+      status: 1,
+      date: 1,
+      startTime: 1,
+    },
+    name: "clinicId_1_consultationMode_1_status_1_date_1_startTime_1",
   },
   {
     key: { date: 1, status: 1 },

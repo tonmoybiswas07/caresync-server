@@ -99,7 +99,7 @@ export const reviewIndexes: IndexDescription[] = [
     name: "doctorId_1_rating_-1",
   },
   {
-    key: { patientId: 1 },
-    name: "patientId_1",
+    key: { patientId: 1, createdAt: -1 },
+    name: "patientId_1_createdAt_-1",
   },
 ];
