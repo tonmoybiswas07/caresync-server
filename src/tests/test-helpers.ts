@@ -10,6 +10,13 @@ export interface UniqueKeySpec {
   transform?: (doc: SeedDocument) => boolean;
 }
 
+interface FakeCursor {
+  sort(spec: Record<string, 1 | -1>): FakeCursor;
+  skip(count: number): FakeCursor;
+  limit(count: number): FakeCursor;
+  toArray(): Promise<SeedDocument[]>;
+}
+
 interface FakeCollection {
   findOne(
     filter: Record<string, unknown>,
@@ -18,11 +25,13 @@ interface FakeCollection {
   find(
     filter: Record<string, unknown>,
     options?: { projection?: Projection },
-  ): { toArray(): Promise<SeedDocument[]> };
+  ): FakeCursor;
+  countDocuments(filter: Record<string, unknown>): Promise<number>;
   insertOne(document: SeedDocument): Promise<{ acknowledged: true; insertedId: ObjectId }>;
   findOneAndUpdate(
     filter: Record<string, unknown>,
     update: { $set?: Record<string, unknown> },
+    options?: { returnDocument?: "before" | "after"; projection?: Projection },
   ): Promise<SeedDocument | null>;
 }
 
@@ -78,6 +87,14 @@ function valuesEqual(stored: unknown, expected: unknown): boolean {
 
 function matchesFilter(document: SeedDocument, filter: Record<string, unknown>): boolean {
   return Object.entries(filter).every(([key, condition]) => {
+    if (key === "$or" && Array.isArray(condition)) {
+      return condition.some((subFilter) =>
+        matchesFilter(document, subFilter as Record<string, unknown>),
+      );
+    }
+    if (condition instanceof RegExp) {
+      return typeof document[key] === "string" && condition.test(document[key]);
+    }
     if (condition !== null && typeof condition === "object" && "$in" in condition) {
       const candidates = (condition as { $in?: unknown[] }).$in;
       if (Array.isArray(candidates)) {
@@ -136,14 +153,48 @@ export function createFakeDatabase(
           return found ? projectDocument(found, options?.projection) : null;
         },
         find(filter, options) {
-          const results = docs
-            .filter((document) => matchesFilter(document, filter))
-            .map((document) => projectDocument(document, options?.projection));
-          return {
+          let results = docs.filter((document) => matchesFilter(document, filter));
+          let skipCount = 0;
+          let limitCount: number | undefined;
+          const cursor: FakeCursor = {
+            sort(spec) {
+              const entries = Object.entries(spec);
+              results = [...results].sort((a, b) => {
+                for (const [field, direction] of entries) {
+                  const av = a[field] instanceof Date ? (a[field] as Date).getTime() : a[field];
+                  const bv = b[field] instanceof Date ? (b[field] as Date).getTime() : b[field];
+                  if (av === bv) {
+                    continue;
+                  }
+                  if (typeof av === "number" && typeof bv === "number") {
+                    return (av - bv) * direction;
+                  }
+                  return String(av).localeCompare(String(bv)) * direction;
+                }
+                return 0;
+              });
+              return cursor;
+            },
+            skip(count) {
+              skipCount = count;
+              return cursor;
+            },
+            limit(count) {
+              limitCount = count;
+              return cursor;
+            },
             async toArray() {
-              return results;
+              const sliced =
+                limitCount === undefined
+                  ? results.slice(skipCount)
+                  : results.slice(skipCount, skipCount + limitCount);
+              return sliced.map((document) => projectDocument(document, options?.projection));
             },
           };
+          return cursor;
+        },
+        async countDocuments(filter) {
+          return docs.filter((document) => matchesFilter(document, filter)).length;
         },
         async insertOne(document) {
           for (const spec of specs) {
@@ -163,13 +214,15 @@ export function createFakeDatabase(
           docs.push({ ...document });
           return { acknowledged: true, insertedId: document._id };
         },
-        async findOneAndUpdate(filter, update) {
+        async findOneAndUpdate(filter, update, options) {
           const found = docs.find((document) => matchesFilter(document, filter));
           if (!found) {
             return null;
           }
+          const before = { ...found };
           Object.assign(found, update.$set ?? {});
-          return { ...found };
+          const result = options?.returnDocument === "before" ? before : { ...found };
+          return projectDocument(result, options?.projection);
         },
       };
     },
