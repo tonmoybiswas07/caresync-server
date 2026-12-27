@@ -92,16 +92,25 @@ function matchesFilter(document: SeedDocument, filter: Record<string, unknown>):
         matchesFilter(document, subFilter as Record<string, unknown>),
       );
     }
+    const stored = document[key];
     if (condition instanceof RegExp) {
-      return typeof document[key] === "string" && condition.test(document[key]);
+      return typeof stored === "string" && condition.test(stored);
     }
-    if (condition !== null && typeof condition === "object" && "$in" in condition) {
-      const candidates = (condition as { $in?: unknown[] }).$in;
-      if (Array.isArray(candidates)) {
-        return candidates.some((candidate) => valuesEqual(document[key], candidate));
+    if (condition !== null && typeof condition === "object") {
+      if ("$in" in condition) {
+        const candidates = (condition as { $in?: unknown[] }).$in;
+        if (Array.isArray(candidates)) {
+          return candidates.some((candidate) => valuesEqual(stored, candidate));
+        }
+      }
+      if ("$ne" in condition) {
+        return !valuesEqual(stored, (condition as { $ne?: unknown }).$ne);
       }
     }
-    return valuesEqual(document[key], condition);
+    if (Array.isArray(stored)) {
+      return stored.some((element) => valuesEqual(element, condition));
+    }
+    return valuesEqual(stored, condition);
   });
 }
 
