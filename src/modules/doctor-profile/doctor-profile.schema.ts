@@ -192,4 +192,10 @@ export const doctorProfileIndexes: IndexDescription[] = [
     key: { clinicIds: 1 },
     name: "clinicIds_1",
   },
+  // Available, approved doctor discovery, optionally narrowed by specialization.
+  // Standalone specialization/verificationStatus filters keep their single-field indexes.
+  {
+    key: { isAvailable: 1, verificationStatus: 1, specialization: 1 },
+    name: "isAvailable_1_verificationStatus_1_specialization_1",
+  },
 ];

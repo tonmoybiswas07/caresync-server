@@ -215,4 +215,9 @@ export const appointmentIndexes: IndexDescription[] = [
     key: { appointmentDate: 1 },
     name: "appointmentDate_1",
   },
+  // Payment-status queues (for example unpaid or failed appointments) ordered by date.
+  {
+    key: { paymentStatus: 1, appointmentDate: 1 },
+    name: "paymentStatus_1_appointmentDate_1",
+  },
 ];

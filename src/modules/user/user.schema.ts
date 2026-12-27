@@ -93,4 +93,15 @@ export const userIndexes: IndexDescription[] = [
     name: "email_1",
     unique: true,
   },
+  // Admin/operator user management filtered by role and account status.
+  {
+    key: { role: 1, status: 1 },
+    name: "role_1_status_1",
+  },
+  // Status-only filters (for example suspended accounts) cannot use the
+  // role-prefixed compound index above.
+  {
+    key: { status: 1 },
+    name: "status_1",
+  },
 ];
