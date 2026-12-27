@@ -2,6 +2,7 @@ import type { Server } from "node:http";
 import { createApp } from "./app.js";
 import { closeDatabase, connectToDatabase } from "./config/database.js";
 import { env } from "./config/env.js";
+import { initializeAppointmentModel } from "./modules/appointment/appointment.model.js";
 import { initializeClinicModel } from "./modules/clinic/clinic.model.js";
 import { initializeDepartmentModel } from "./modules/department/department.model.js";
 import { initializeDoctorProfileModel } from "./modules/doctor-profile/doctor-profile.model.js";
@@ -57,6 +58,7 @@ async function bootstrap(): Promise<void> {
   await initializeDepartmentModel();
   await initializeClinicModel();
   await initializeSlotModel();
+  await initializeAppointmentModel();
   console.log(`[database] Connected to MongoDB database "${env.mongoDbName}"`);
 
   const app = createApp();
